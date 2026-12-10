@@ -1920,6 +1920,8 @@ def codex_hook_trust():
     homes += glob.glob(os.path.join(HOME, "Library", "Application Support", "orca", "codex-accounts", "*", "home"))
     out = []
     for home in homes:
+        if not os.path.isdir(home):   # Codex absent de la machine : rien à approuver
+            continue
         hooks = os.path.join(home, "hooks.json")
         try:
             entries = (json.loads(read_text(hooks) or "{}").get("hooks") or {}).get("SessionStart") or []
@@ -2253,6 +2255,8 @@ Full guide: `{GUIDE}`.
 
 
 def skill_state():
+    if not os.path.isdir(os.path.dirname(SKILL_DIR)):
+        return "absent"   # aucun agent à skills partagés sur la machine
     if read_text(os.path.join(SKILL_DIR, "SKILL.md")) != skill_text():
         return L("non installé", "not installed")
     for _, d in SKILL_LINKS:
@@ -2469,6 +2473,9 @@ def cmd_doctor(args):
                                                        L("présent", "present") if os.path.isfile(INDEX_FILE) else L("ABSENT", "MISSING")))
     on_path = any(os.path.isfile(os.path.join(p, "mem")) for p in os.environ.get("PATH", "").split(":"))
     print(L("  commande `mem` dans le PATH : %s (%s)", "  `mem` command on the PATH: %s (%s)") % (L("oui", "yes") if on_path else L("NON", "NO"), MEM_BIN))
+    if not on_path:
+        print(L("  ajouter %s au PATH (par exemple dans ~/.zshrc : export PATH=\"$HOME/.local/bin:$PATH\")",
+                "  add %s to the PATH (for example in ~/.zshrc: export PATH=\"$HOME/.local/bin:$PATH\")") % os.path.dirname(MEM_BIN))
     ok &= os.path.exists(MEM_BIN)
     unresolved = [s["slug"] for s in stores if s["kind"] == "projet" and not s["real"]]
     if unresolved:
@@ -2527,7 +2534,7 @@ def cmd_doctor(args):
     sk = skill_state()
     print(L("\nSkill partagé (agents qui lisent des skills : Cursor, Kimi) :", "\nShared skill (agents that read skills: Cursor, Kimi):"))
     print("  %-28s %-16s %s" % ("memoire-partagee", sk, SKILL_DIR))
-    if sk != "OK":
+    if sk not in ("OK", "absent"):
         ok = False
     d = ui_ping(UI_PORT)
     print(L("\nInterface du hub :", "\nHub interface:"))
@@ -2860,7 +2867,7 @@ def ui_agents():
                      "state": L("en place", "in place") if state == "OK" else state, "ok": ok, "path": path})
     sk = skill_state()
     rows.append({"group": L("Skill partagé", "Shared skill"), "agent": "Cursor, Kimi", "how": "skill memoire-partagee",
-                 "state": L("en place", "in place") if sk == "OK" else sk, "ok": sk == "OK", "path": SKILL_DIR})
+                 "state": L("en place", "in place") if sk == "OK" else sk, "ok": sk in ("OK", "absent"), "path": SKILL_DIR})
     activity = []
     for name, fn in (("Claude Code", claude_sessions), ("Codex", codex_sessions), ("Antigravity", agy_sessions), ("Grok", grok_sessions), ("Gemini CLI", gemini_sessions)):
         try:
