@@ -1,0 +1,3329 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""mem: one shared memory for every coding agent on a machine (Claude Code, Codex,
+Antigravity, Gemini CLI, Grok...), so work moves from one agent to another without repeating anything.
+Python 3.9+, standard library only. Help in the chosen language: mem help.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import select
+import sqlite3
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+VERSION = "3"
+HOME = os.path.expanduser("~")
+HUB = os.environ.get("MEM_HUB") or os.path.join(HOME, ".agents", "memory")
+CODE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))   # le dépôt : bin/ et ui/
+CONFIG_FILE = os.path.join(HUB, "config.json")                               # langue, nom de l'utilisateur
+
+
+def _read_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+CONFIG = _read_config()
+
+
+def _detect_lang():
+    """MEM_LANG, puis la configuration du hub, puis la langue du système ; anglais par défaut."""
+    v = (os.environ.get("MEM_LANG") or CONFIG.get("lang") or "").strip().lower()
+    if v[:2] in ("fr", "en"):
+        return v[:2]
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        x = os.environ.get(k, "")
+        if x:
+            return "fr" if x.lower().startswith("fr") else "en"
+    return "en"
+
+
+LANG = _detect_lang()
+
+
+def L(fr, en):
+    """Texte dans la langue choisie (français ou anglais)."""
+    return fr if LANG == "fr" else en
+
+
+USER_NAME = (os.environ.get("MEM_USER") or CONFIG.get("user") or "").strip()
+
+
+def user():
+    """Nom de la personne servie par les agents, ou « l'utilisateur »."""
+    return USER_NAME or L("l'utilisateur", "the user")
+
+
+def user_of():
+    """« de Sam », « d'Alex », « de l'utilisateur », « Sam's », « the user's »."""
+    if LANG == "fr":
+        return ("d'" if USER_NAME[:1].lower() in "aeiouyhéèêàâîôû" else "de ") + USER_NAME if USER_NAME else "de l'utilisateur"
+    return (USER_NAME + "'s") if USER_NAME else "the user's"
+
+
+COLON = " : " if LANG == "fr" else ": "   # typographie : espace avant les deux-points en français seulement
+
+
+def cap(s):
+    return s[:1].upper() + s[1:]
+
+
+def guide_path():
+    """Mode d'emploi : celui du hub s'il existe (guide local), sinon celui du dépôt, dans la langue choisie."""
+    own = os.path.join(HUB, "README.md")
+    if os.path.isfile(own):
+        return own
+    fr = os.path.join(CODE_DIR, "README.fr.md")
+    return fr if LANG == "fr" and os.path.isfile(fr) else os.path.join(CODE_DIR, "README.md")
+
+
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
+MEM_BIN = os.path.join(HOME, ".local", "bin", "mem")
+CACHE_DIR = os.path.join(HUB, ".cache")
+HANDOFF_DIR = os.path.join(HUB, "handoffs")
+INDEX_FILE = os.path.join(HUB, "INDEX.md")
+
+GENERIC_NAMES = {"app", "apps", "data", "doc", "docs", "src", "project", "projects", "code", "web",
+                 "site", "test", "tests", "tmp", "scratch", "volumes", "mcp", "memory"}
+
+AGENT_LABEL = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "agy": "Antigravity",
+    "grok": "Grok",
+    "gemini": "Gemini CLI",
+}
+
+BLOCK_BEGIN = "<!-- memoire-partagee:begin"
+BLOCK_END = "<!-- memoire-partagee:end -->"
+
+
+# ───────────────────────── utilitaires ─────────────────────────
+
+def slug(path):
+    """Nom de dossier que Claude Code dérive d'un chemin (sens unique, avec perte)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def real(path):
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
+def role_label(role):
+    """Nom affiché d'un rôle de dossier (les clés internes restent en français)."""
+    return {"projet": L("projet", "project"), "dossier courant": L("dossier courant", "current folder"),
+            "parent": L("dossier parent", "parent folder")}.get(role, role)
+
+
+def is_wide(path):
+    """Dossiers trop larges pour qu'un sous-dossier compte comme « le même projet »."""
+    p = path.rstrip("/") or "/"
+    if p in ("/", HOME, "/Volumes", "/tmp", "/private/tmp", "/Users"):
+        return True
+    parts = [x for x in p.split("/") if x]
+    return len(parts) == 2 and parts[0] == "Volumes"
+
+
+def git_top(cwd):
+    """Dossier contenant `.git` le plus proche (fichier ou dossier), sinon None."""
+    p = real(cwd)
+    while True:
+        if is_wide(p):
+            return None
+        if os.path.exists(os.path.join(p, ".git")):
+            return p
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+
+
+def main_repo(top):
+    """Pour un worktree git (`.git` est un fichier), la racine du dépôt principal."""
+    dotgit = os.path.join(top, ".git")
+    if os.path.isfile(dotgit):
+        m = re.match(r"gitdir:\s*(.+?)/\.git/worktrees/[^/\n]+\s*$", read_text(dotgit, 2000).strip())
+        if m:
+            base = m.group(1)
+            if not os.path.isabs(base):
+                base = os.path.join(top, base)
+            return real(base)
+    return top
+
+
+def project_root(cwd):
+    """Racine du projet : dépôt git englobant (dépôt principal pour un worktree, comme le fait
+    Claude Code pour son dossier mémoire), sinon le dossier lui-même."""
+    top = git_top(cwd)
+    return main_repo(top) if top else real(cwd)
+
+
+def scope_roots(cwd):
+    """Dossiers qui comptent comme « ce projet » pour retrouver les sessions : le dépôt
+    principal, tous ses worktrees, et le dossier courant."""
+    root = project_root(cwd)
+    roots = [root]
+    top = git_top(cwd)
+    if top and top not in roots:
+        roots.append(top)
+    for f in glob.glob(os.path.join(root, ".git", "worktrees", "*", "gitdir")):
+        wt = os.path.dirname(read_text(f, 2000).strip())
+        if wt and real(wt) not in roots:
+            roots.append(real(wt))
+    return roots
+
+
+def memdir_for(path):
+    return os.path.join(CLAUDE_PROJECTS, slug(path), "memory")
+
+
+def md_files(d):
+    try:
+        return sorted(f for f in os.listdir(d)
+                      if f.endswith(".md") and f != "MEMORY.md" and not f.startswith("."))
+    except OSError:
+        return []
+
+
+def read_text(path, limit=None):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit) if limit else fh.read()
+    except OSError:
+        return ""
+
+
+def atomic_write(path, text, mode=None):
+    path_real = real(path) if os.path.islink(path) else path
+    d = os.path.dirname(path_real)
+    os.makedirs(d, exist_ok=True)
+    if mode is None and os.path.exists(path_real):
+        mode = os.stat(path_real).st_mode & 0o777
+    fd, tmp = tempfile.mkstemp(prefix=".mem-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path_real)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def save_cache(name, data):
+    try:
+        atomic_write(os.path.join(CACHE_DIR, name), json.dumps(data, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def norm(s):
+    s = unicodedata.normalize("NFKD", s)
+    return "".join(c for c in s if not unicodedata.combining(c)).casefold()
+
+
+def no_dash(s):
+    """Option `no_em_dash` de la configuration : aucun tiret cadratin dans ce que `mem` affiche ou génère."""
+    return re.sub(r"\s*\u2014\s*", COLON, s or "") if CONFIG.get("no_em_dash") else (s or "")
+
+
+def one_line(s, n=160):
+    s = re.sub(r"\s+", " ", no_dash(s)).strip()
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{30,}"
+    r"|eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+KV_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|mot de passe|token|secret|api[_-]?key|bearer)\b(\s*[:=]\s*|\s+)([^\s`'\"]{8,})")
+
+
+def redact(s):
+    s = SECRET_RE.sub(L("[masqué]", "[hidden]"), s)
+    return KV_SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + L("[masqué]", "[hidden]"), s)
+
+
+def parse_ts(s):
+    """Horodatage ISO tolérant (fractions de longueur variable) vers epoch."""
+    if not s:
+        return 0.0
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?\s*(Z|[+-]\d\d:?\d\d)?", str(s))
+    if not m:
+        return 0.0
+    y, mo, d, h, mi, sec = (int(m.group(i)) for i in range(1, 7))
+    if y < 1971:
+        return 0.0
+    frac = float("0." + m.group(7)) if m.group(7) else 0.0
+    tz = m.group(8)
+    off = 0
+    if tz and tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        digits = tz[1:].replace(":", "")
+        off = sign * (int(digits[:2]) * 3600 + int(digits[2:4]) * 60)
+    dt = datetime.datetime(y, mo, d, h, mi, sec, tzinfo=datetime.timezone.utc)
+    return dt.timestamp() - off + frac
+
+
+def ago(ts):
+    if not ts:
+        return L("date inconnue", "unknown date")
+    delta = time.time() - ts
+    lt = time.localtime(ts)
+    if delta < 90:
+        return L("à l'instant", "just now")
+    if delta < 3600:
+        return L("il y a %d min", "%d min ago") % (delta // 60)
+    if delta < 86400 and lt.tm_yday == time.localtime().tm_yday:
+        return L("aujourd'hui %s", "today %s") % time.strftime("%H:%M", lt)
+    if delta < 2 * 86400:
+        return L("hier %s", "yesterday %s") % time.strftime("%H:%M", lt) if (time.localtime().tm_yday - lt.tm_yday) % 365 == 1 \
+            else "il y a %d h" % (delta // 3600)
+    if delta < 7 * 86400:
+        return "il y a %d j" % (delta // 86400)
+    return time.strftime("%Y-%m-%d", lt)
+
+
+def detect_agent():
+    """Agent appelant : le plus proche ancêtre connu dans l'arbre des processus."""
+    forced = os.environ.get("MEM_AGENT")
+    if forced:
+        return forced
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True,
+                             text=True, timeout=3).stdout
+        procs = {}
+        for line in out.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) == 3:
+                procs[parts[0]] = (parts[1], parts[2])
+        pid = str(os.getppid())
+        for _ in range(25):
+            if pid not in procs:
+                break
+            ppid, cmd = procs[pid]
+            head = " ".join(cmd.split()[:2]).lower()
+            first = os.path.basename(cmd.split()[0]).lower() if cmd.split() else ""
+            if first in ("codex",) or "/codex" in head or "codex-" in first:
+                return "codex"
+            if first in ("agy", "antigravity") or "antigravity" in head:
+                return "agy"
+            if first == "grok" or "/.grok/" in head:
+                return "grok"
+            if first == "gemini" or re.search(r"/gemini(\s|$)|gemini-cli", cmd.lower()[:400]):
+                return "gemini"
+            if first == "claude" or "/claude/versions/" in head or "claude-code" in head:
+                return "claude"
+            pid = ppid
+    except Exception:
+        pass
+    e = os.environ
+    if e.get("CLAUDECODE"):
+        return "claude"
+    return "agent"
+
+
+# ───────────────────────── mémoires ─────────────────────────
+
+def parse_memory(path):
+    text = read_text(path)
+    meta = {}
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            for line in text[3:end].splitlines():
+                m = re.match(r"^\s*(name|title|description|type)\s*:\s*(.*)$", line)
+                if m and m.group(1) not in meta:
+                    val = m.group(2).strip()
+                    if len(val) > 1 and val[0] == val[-1] == '"':
+                        try:
+                            val = json.loads(val)
+                        except Exception:
+                            val = val[1:-1]
+                    meta[m.group(1)] = val.strip("'")
+            body = text[end + 4:].lstrip("\n")
+    stem = os.path.basename(path)[:-3] if path.endswith(".md") else os.path.basename(path)
+    title = meta.get("name") or meta.get("title")
+    if not title:
+        m = re.search(r"^#+\s+(.+)$", body, re.M)
+        title = m.group(1).strip() if m else stem
+    desc = meta.get("description")
+    if not desc:
+        for line in body.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and not line.startswith("---"):
+                desc = line
+                break
+    return {
+        "path": path, "stem": stem, "title": title, "desc": one_line(desc or "", 180),
+        "type": meta.get("type", ""), "text": text, "body": body,
+    }
+
+
+def unslug(name):
+    """Retrouve le vrai chemin d'un dossier Claude en parcourant le disque."""
+    def rec(base, rest, depth):
+        if not rest:
+            return base
+        if depth > 14:
+            return None
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            return None
+        cands = []
+        for e in entries:
+            s = "-" + slug(e)
+            if rest == s or rest.startswith(s + "-"):
+                cands.append((len(s), e))
+        for ln, e in sorted(cands, reverse=True):
+            full = os.path.join(base, e)
+            if rest == "-" + slug(e):
+                return full
+            if os.path.isdir(full):
+                r = rec(full, rest[ln:], depth + 1)
+                if r:
+                    return r
+        return None
+    return rec("/", name, 0)
+
+
+def unslug_partial(name):
+    """Pour un dossier disparu : (plus long préfixe encore présent, reste du nom)."""
+    base, rest = "/", name
+    while rest:
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            break
+        best = None
+        for e in entries:
+            s = "-" + slug(e)
+            if rest.startswith(s + "-") and os.path.isdir(os.path.join(base, e)):
+                if best is None or len(s) > len(best[0]):
+                    best = (s, e)
+        if not best:
+            break
+        base = os.path.join(base, best[1])
+        rest = rest[len(best[0]):]
+    return base, rest.strip("-")
+
+
+def claude_head(path, max_lines=60):
+    """Métadonnées d'une session Claude lues en tête de fichier."""
+    meta = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= max_lines:
+                    break
+                if '"cwd"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("cwd"):
+                    meta = {"cwd": d.get("cwd"), "entrypoint": d.get("entrypoint", ""),
+                            "sid": d.get("sessionId", ""), "sidechain": bool(d.get("isSidechain"))}
+                    break
+    except OSError:
+        pass
+    return meta
+
+
+def resolve_project_path(name, proj_dir, cache):
+    if name in cache and (cache[name] is None or slug(cache[name]) == name):
+        return cache[name]
+    found = None
+    sessions = sorted(glob.glob(os.path.join(proj_dir, "*.jsonl")), key=lambda f: -os.path.getmtime(f))
+    for f in sessions[:4]:
+        cwd = claude_head(f).get("cwd")
+        if cwd and slug(cwd) == name:
+            found = cwd
+            break
+    if not found:
+        found = unslug(name)
+    cache[name] = found
+    cache["__dirty__"] = True
+    return found
+
+
+def all_stores():
+    """Toutes les sources de mémoire de la machine."""
+    cache = load_json(os.path.join(CACHE_DIR, "paths.json"), {})
+    stores = []
+    for d in sorted(glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "memory"))):
+        files = md_files(d)
+        if not files:
+            continue
+        proj = os.path.dirname(d)
+        name = os.path.basename(proj)
+        path = resolve_project_path(name, proj, cache)
+        stores.append({"kind": "projet", "slug": name, "real": path, "dir": d,
+                       "files": [os.path.join(d, f) for f in files]})
+    if cache.pop("__dirty__", False):
+        save_cache("paths.json", cache)
+    # libellés lisibles et uniques
+    used = {}
+    for s in stores:
+        if s["real"] and real(s["real"]) == real(HOME):
+            s["label"] = "global"
+            continue
+        if s["real"]:
+            base = os.path.basename(s["real"].rstrip("/")).lstrip(".")
+        else:
+            prefix, rest = unslug_partial(s["slug"])
+            base = rest or s["slug"].strip("-")
+            s["gone"] = os.path.join(prefix, rest)
+        used.setdefault(base, []).append(s)
+    for base, group in used.items():
+        for s in group:
+            parent = os.path.basename(os.path.dirname(s["real"].rstrip("/"))) if s["real"] else ""
+            if parent and (len(group) > 1 or base.lower() in GENERIC_NAMES):
+                s["label"] = parent + "." + base
+            else:
+                s["label"] = base
+    seen = set()
+    for s in stores:
+        if s["label"] in seen:
+            s["label"] = s["slug"].strip("-")
+        seen.add(s["label"])
+    # autres agents
+    extra = [
+        ("antigravity", os.path.join(HOME, ".gemini", "config"), ["GEMINI.md"], "rules"),
+        ("hermes", os.path.join(HOME, ".hermes", "memories"), None, None),
+        ("openclaw", os.path.join(HOME, ".openclaw", "workspace"), ["MEMORY.md"], None),
+        ("codex", os.path.join(HOME, ".codex", "memories"), None, None),
+    ]
+    for label, d, only, sub in extra:
+        files = []
+        if only:
+            files += [os.path.join(d, f) for f in only if os.path.isfile(os.path.join(d, f))]
+        else:
+            files += sorted(glob.glob(os.path.join(d, "*.md")))
+        if sub:
+            files += sorted(f for f in glob.glob(os.path.join(d, sub, "*.md"))
+                            if os.path.basename(f) != "memoire-partagee.md")
+        if files:
+            stores.append({"kind": "source", "slug": label, "real": None, "dir": d,
+                           "files": files, "label": label, "linkdir": os.path.join(d, sub) if sub else d})
+    return stores
+
+
+def store_for(path, stores):
+    d = real(memdir_for(path))
+    for s in stores:
+        if s["kind"] == "projet" and real(s["dir"]) == d:
+            return s
+    return None
+
+
+def memory_chain(cwd, stores):
+    """Mémoires qui s'appliquent au dossier courant, de la plus proche à la plus générale."""
+    cwd = real(cwd)
+    root = project_root(cwd)
+    chain, seen = [], set()
+
+    def add(role, path):
+        s = store_for(path, stores)
+        if s and s["dir"] not in seen:
+            seen.add(s["dir"])
+            chain.append((role, path, s))
+
+    add("projet", root)
+    if cwd != root:
+        add("dossier courant", cwd)
+    p = os.path.dirname(root)
+    while p and p != "/" and p != os.path.dirname(p):
+        if real(p) != real(HOME):
+            add("parent", p)
+        p = os.path.dirname(p)
+    if real(root) != real(HOME):
+        add("global", HOME)
+    else:
+        chain = [("global", path, s) for (_, path, s) in chain]
+    return root, chain
+
+
+def build_index(stores, write=True):
+    lines = [
+        L("# Mémoire partagée : index", "# Shared memory: index"),
+        "",
+        L("Fichier généré par `mem` à chaque appel. Ne pas le modifier à la main.", "File generated by `mem` on every call. Do not edit by hand."),
+        L("Toutes les mémoires de tous les projets, lisibles par n'importe quel agent.", "Every memory of every project, readable by any agent."),
+        L("Mode d'emploi : `%s`. Commande : `%s`.", "Guide: `%s`. Command: `%s`.") % (guide_path(), MEM_BIN),
+        "",
+    ]
+    ordered = sorted(stores, key=lambda s: (s["kind"] != "projet", s["label"] != "global", s["label"].lower()))
+    total = 0
+    for s in ordered:
+        if s["kind"] == "projet":
+            head = "## %s : `%s`" % (s["label"], s["real"] or (L("ancien dossier, vers ", "former folder, to ") + s.get("gone", "?")))
+            if s["label"] == "global":
+                head = L("## global (valable partout) : `%s`", "## global (applies everywhere): `%s`") % HOME
+        else:
+            head = L("## source %s", "## source %s") % s["label"]
+        lines += [head, "", L("Dossier : `%s`", "Folder: `%s`") % s["dir"], ""]
+        for f in s["files"]:
+            m = parse_memory(f)
+            total += 1
+            lines.append(("- [%s](%s)" + COLON + "%s") % (m["stem"], f, m["desc"] or m["title"]))
+        lines.append("")
+    lines.insert(5, L("%d mémoires, %d dossiers.", "%d memories, %d folders.") % (total, len(ordered)))
+    text = "\n".join(lines).rstrip() + "\n"
+    if write and read_text(INDEX_FILE) != text:
+        try:
+            atomic_write(INDEX_FILE, text, 0o644)
+        except Exception:
+            pass
+    return text
+
+
+def sync_links(stores):
+    """Liens du hub vers chaque dossier mémoire (pour parcourir tout sous un seul toit)."""
+    wanted = {}
+    for s in stores:
+        if s["kind"] == "projet":
+            if s["label"] == "global":
+                wanted[os.path.join(HUB, "global")] = s["dir"]
+            else:
+                wanted[os.path.join(HUB, "projects", s["label"])] = s["dir"]
+        else:
+            wanted[os.path.join(HUB, "sources", s["label"])] = s.get("linkdir") or s["dir"]
+    if os.path.join(HUB, "global") not in wanted:
+        g = memdir_for(HOME)
+        os.makedirs(g, exist_ok=True)
+        wanted[os.path.join(HUB, "global")] = g
+    for sub in ("projects", "sources"):
+        d = os.path.join(HUB, sub)
+        os.makedirs(d, exist_ok=True)
+        for e in os.listdir(d):
+            p = os.path.join(d, e)
+            if os.path.islink(p) and p not in wanted:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    for link, target in wanted.items():
+        try:
+            if os.path.islink(link):
+                if os.readlink(link) == target:
+                    continue
+                os.unlink(link)
+            elif os.path.exists(link):
+                continue
+            os.symlink(target, link)
+        except OSError:
+            pass
+
+
+def refresh():
+    stores = all_stores()
+    try:
+        sync_links(stores)
+        build_index(stores)
+    except Exception:
+        pass
+    return stores
+
+
+# ───────────────────────── sessions des agents ─────────────────────────
+
+def in_scope(cwd, roots):
+    if not cwd:
+        return False
+    c = real(cwd)
+    for root in ([roots] if isinstance(roots, str) else roots):
+        r = real(root)
+        if c == r or ((not is_wide(r)) and c.startswith(r.rstrip("/") + "/")):
+            return True
+    return False
+
+
+def clean_user_text(t):
+    if not t:
+        return ""
+    t = re.sub(r"<system-reminder>.*?</system-reminder>", "", t, flags=re.S)
+    t = re.sub(r"</?pasted_content[^>]*>", "", t)
+    t = t.strip()
+    if not t or t.startswith("<") or t.startswith("[Request interrupted") \
+            or t.startswith("Base directory for this skill") or t.startswith("# AGENTS.md") \
+            or t.startswith("Caveat:") or t.startswith("This session is being continued from a previous") \
+            or t.startswith("Stop hook feedback"):
+        return ""
+    return t
+
+
+def tail_lines(path, size):
+    try:
+        total = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if total > size:
+                fh.seek(total - size)
+                data = fh.read()
+                nl = data.find(b"\n")
+                data = data[nl + 1:] if nl != -1 else data
+            else:
+                data = fh.read()
+        return data.decode("utf-8", "replace").splitlines(), total > size
+    except OSError:
+        return [], False
+
+
+def claude_events(path, want_users=3):
+    """Titre, demandes et réponses d'une session Claude, lus en queue de fichier."""
+    title, users, assistants = "", [], []
+    for size in (2_500_000, 12_000_000, 80_000_000):
+        title, users, assistants = "", [], []
+        lines, truncated = tail_lines(path, size)
+        for line in lines:
+            if not line or line[0] != "{":
+                continue
+            if '"type":"user"' not in line and '"type":"assistant"' not in line \
+                    and '"ai-title"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            t = d.get("type")
+            if t == "ai-title":
+                title = d.get("aiTitle") or title
+                continue
+            if d.get("isSidechain") or d.get("isMeta"):
+                continue
+            ts = parse_ts(d.get("timestamp"))
+            content = (d.get("message") or {}).get("content")
+            if t == "user":
+                if isinstance(content, str):
+                    txt = clean_user_text(content)
+                elif isinstance(content, list):
+                    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                        continue
+                    txt = clean_user_text("\n".join(b.get("text", "") for b in content
+                                                    if isinstance(b, dict) and b.get("type") == "text"))
+                else:
+                    txt = ""
+                if txt:
+                    if users and txt.startswith(users[-1][1][:200]):
+                        users[-1] = (ts, txt)
+                    else:
+                        users.append((ts, txt))
+            elif t == "assistant" and isinstance(content, list):
+                txt = "\n".join(b.get("text", "") for b in content
+                                if isinstance(b, dict) and b.get("type") == "text").strip()
+                if txt:
+                    assistants.append((ts, txt))
+        if len(users) >= want_users or not truncated:
+            break
+    return title, users, assistants
+
+
+def claude_sessions(scope, days, limit):
+    out = []
+    try:
+        dirs = os.listdir(CLAUDE_PROJECTS)
+    except OSError:
+        return out
+    if scope:
+        keys = [(slug(real(r)), is_wide(real(r))) for r in scope]
+        dirs = [d for d in dirs if any(d == k or (not wide and d.startswith(k + "-")) for k, wide in keys)]
+    now = time.time()
+    files = []
+    for d in dirs:
+        for f in glob.glob(os.path.join(CLAUDE_PROJECTS, d, "*.jsonl")):
+            try:
+                mt = os.path.getmtime(f)
+            except OSError:
+                continue
+            if now - mt <= days * 86400:
+                files.append((mt, f))
+    files.sort(reverse=True)
+    for mt, f in files[: max(40, limit * 8)]:
+        meta = claude_head(f)
+        if not meta or meta.get("sidechain"):
+            continue
+        if str(meta.get("entrypoint", "")).startswith("sdk"):
+            continue  # appels sans écran lancés par un autre agent ou un script
+        if scope and not in_scope(meta["cwd"], scope):
+            continue
+        out.append({"agent": "claude", "id": meta.get("sid") or os.path.basename(f)[:-6],
+                    "cwd": meta["cwd"], "last": mt, "path": f, "title": ""})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def codex_homes():
+    homes = [os.path.join(HOME, ".codex")]
+    homes += glob.glob(os.path.join(HOME, "Library", "Application Support", "orca", "codex-accounts", "*", "home"))
+    seen, out = set(), []
+    for h in homes:
+        for sub in ("sessions", "archived_sessions"):
+            d = real(os.path.join(h, sub))
+            if os.path.isdir(d) and d not in seen:
+                seen.add(d)
+                out.append(d)
+    return out
+
+
+def codex_meta(path, cache):
+    key = path
+    if key in cache:
+        return cache[key]
+    meta = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline()
+        p = json.loads(first).get("payload", {})
+        src = p.get("source")
+        meta = {"cwd": p.get("cwd", ""), "originator": p.get("originator", ""),
+                "source": src if isinstance(src, str) else "subagent",
+                "thread_source": p.get("thread_source", ""), "sid": p.get("id") or p.get("session_id", "")}
+    except Exception:
+        meta = {}
+    cache[key] = meta
+    cache["__dirty__"] = True
+    return meta
+
+
+def codex_sessions(scope, days, limit):
+    out = []
+    cache = load_json(os.path.join(CACHE_DIR, "codex_meta.json"), {})
+    now = time.time()
+    files = []
+    for d in codex_homes():
+        for f in glob.glob(os.path.join(d, "**", "rollout-*.jsonl"), recursive=True):
+            try:
+                mt = os.path.getmtime(f)
+            except OSError:
+                continue
+            if now - mt <= days * 86400:
+                files.append((mt, f))
+    files.sort(reverse=True)
+    for mt, f in files:
+        meta = codex_meta(f, cache)
+        if not meta or meta.get("thread_source") != "user":
+            continue
+        if meta.get("source") in ("exec", "subagent") or meta.get("originator") == "codex_exec":
+            continue
+        if scope and not in_scope(meta.get("cwd"), scope):
+            continue
+        out.append({"agent": "codex", "id": meta.get("sid", ""), "cwd": meta.get("cwd", ""),
+                    "last": mt, "path": f, "title": ""})
+        if len(out) >= limit:
+            break
+    if cache.pop("__dirty__", False):
+        save_cache("codex_meta.json", cache)
+    return out
+
+
+def codex_events(path):
+    users, assistants = [], []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"role":"user"' not in line and '"role":"assistant"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                p = d.get("payload", {})
+                if d.get("type") != "response_item" or p.get("type") != "message":
+                    continue
+                ts = parse_ts(d.get("timestamp"))
+                txt = "\n".join(b.get("text", "") for b in p.get("content", [])
+                                if isinstance(b, dict) and b.get("type") in ("input_text", "output_text")).strip()
+                if p.get("role") == "user":
+                    if txt.startswith("# Files mentioned by the user") and "## My request for Codex:" in txt:
+                        txt = txt.split("## My request for Codex:", 1)[1]
+                    txt = clean_user_text(txt)
+                    if txt:
+                        users.append((ts, txt))
+                elif p.get("role") == "assistant" and txt:
+                    assistants.append((ts, txt))
+    except OSError:
+        pass
+    title = one_line(users[0][1], 70) if users else ""
+    return title, users, assistants
+
+
+AGY_APPS = ("antigravity-cli", "antigravity", "antigravity-ide")
+
+
+def agy_history():
+    """Demandes tapées dans Antigravity CLI, par conversation."""
+    hist = {}
+    path = os.path.join(HOME, ".gemini", "antigravity-cli", "history.jsonl")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                cid = d.get("conversationId")
+                if not cid or d.get("type") == "slash_command":
+                    continue
+                hist.setdefault(cid, []).append((d.get("timestamp", 0) / 1000.0, d.get("display", "")))
+    except OSError:
+        pass
+    return hist
+
+
+def agy_connect(app):
+    db = os.path.join(HOME, ".gemini", app, "conversation_summaries.db")
+    if not os.path.isfile(db):
+        return None
+    try:
+        return sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=1.5)  # lecture seule stricte
+    except Exception:
+        return None
+
+
+def agy_sessions(scope, days, limit):
+    out = []
+    hist = None
+    headless = set()
+    cutoff = time.time() - days * 86400
+    for app in AGY_APPS:
+        con = agy_connect(app)
+        if not con:
+            continue
+        try:
+            rows = con.execute(
+                "select conversation_id, title, preview, step_count, last_modified_time, "
+                "last_user_input_time, workspace_uris from conversation_summaries "
+                "where nesting_depth = 0 and agent_name = '' and step_count > 0 "
+                "order by last_modified_time desc limit 200").fetchall()
+        except Exception:
+            rows = []
+        finally:
+            con.close()
+        if app == "antigravity-cli" and hist is None:
+            hist = agy_history()
+        for cid, title, preview, steps, lm, lu, uris in rows:
+            last = parse_ts(lm)
+            if last < cutoff or not parse_ts(lu):
+                continue
+            try:
+                cwds = [u[7:] if u.startswith("file://") else u for u in json.loads(uris or "[]")]
+            except Exception:
+                cwds = []
+            cwd = next((c for c in cwds if not scope or in_scope(c, scope)), None)
+            if scope and not cwd:
+                continue
+            if app == "antigravity-cli" and hist is not None and cid not in hist:
+                headless.add(cid)  # appel `agy -p` lancé par un script ou un autre agent
+            if cid in headless:
+                continue
+            out.append({"agent": "agy", "id": cid, "cwd": cwd or (cwds[0] if cwds else ""), "last": last,
+                        "path": os.path.join(HOME, ".gemini", app, "brain", cid), "app": app,
+                        "title": title or one_line(preview, 70), "steps": steps})
+    # la même conversation peut figurer dans la base du CLI et dans celle de l'application
+    best = {}
+    for s in out:
+        if s["id"] in headless:
+            continue
+        cur = best.get(s["id"])
+        if cur is None or (s["app"] == "antigravity-cli" and cur["app"] != "antigravity-cli"):
+            best[s["id"]] = s
+    out = sorted(best.values(), key=lambda s: -s["last"])
+    return out[:limit]
+
+
+def agy_transcript(sess):
+    for app in (sess.get("app", "antigravity-cli"),) + AGY_APPS:
+        f = os.path.join(HOME, ".gemini", app, "brain", sess["id"], ".system_generated", "logs", "transcript.jsonl")
+        if os.path.isfile(f):
+            return f
+    return None
+
+
+def agy_events(sess):
+    users, assistants = [], []
+    log = agy_transcript(sess)
+    if log:
+        lines, _ = tail_lines(log, 4_000_000)
+        for line in lines:
+            if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            ts = parse_ts(d.get("created_at"))
+            content = d.get("content") or ""
+            if d.get("type") == "USER_INPUT":
+                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                txt = clean_user_text(m.group(1) if m else content)
+                if txt:
+                    users.append((ts, txt))
+            elif d.get("type") == "PLANNER_RESPONSE" and content.strip():
+                assistants.append((ts, content.strip()))
+        if users or assistants:
+            return sess.get("title", ""), users, assistants
+    # repli : historique de saisie et index de recherche, qui peut avoir du retard
+    if sess.get("app") == "antigravity-cli":
+        users = [(ts, clean_user_text(t)) for ts, t in agy_history().get(sess["id"], [])]
+        users = [u for u in users if u[1]]
+    con = agy_connect(sess.get("app", "antigravity-cli"))
+    if con:
+        try:
+            row = con.execute(
+                "select agent_body, user_body, chunk_last_step from conversations_fts where conversation_id = ? "
+                "order by cast(chunk_index as integer) desc limit 1", (sess["id"],)).fetchone()
+            if row and row[0]:
+                body = row[0].strip()
+                tail = body[-2600:]
+                cut = tail.find("\n\n")
+                if len(body) > 2600 and 0 <= cut < 900:
+                    tail = tail[cut + 2:]
+                note = ""
+                try:
+                    if int(row[2]) < int(sess.get("steps") or 0) - 1:
+                        note = (L("[Extrait arrêté à l'étape %s sur %s : la conversation a continué ensuite, "
+                                "voir `agy --conversation %s`]\n\n", "[Excerpt stops at step %s of %s: the conversation went on afterwards, see `agy --conversation %s`]\n\n") % (row[2], sess.get("steps"), sess["id"]))
+                except (TypeError, ValueError):
+                    pass
+                assistants.append((sess["last"], note + tail.strip()))
+            if row and row[1] and not users:
+                users.append((sess["last"], one_line(row[1][-600:], 600)))
+        except Exception:
+            pass
+        finally:
+            con.close()
+    return sess.get("title", ""), users, assistants
+
+
+def agy_artifacts(sess):
+    d = sess.get("path", "")
+    found = []
+    try:
+        for root, dirs, files in os.walk(d):
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x != "scratch"]
+            for f in files:
+                if f.endswith(".md"):
+                    found.append(os.path.join(root, f))
+    except OSError:
+        pass
+    return sorted(found, key=lambda f: -os.path.getmtime(f))[:6]
+
+
+def grok_sessions(scope, days, limit):
+    """Sessions de Grok (`~/.grok/sessions/<dossier>/<id>/`). Les lancements sans écran sont écartés, comme pour Codex."""
+    out, now = [], time.time()
+    for f in glob.glob(os.path.join(HOME, ".grok", "sessions", "*", "*", "summary.json")):
+        try:
+            mt = os.path.getmtime(f)
+        except OSError:
+            continue
+        if now - mt > days * 86400:
+            continue
+        d = load_json(f, {})
+        info = d.get("info") or {}
+        if d.get("session_kind") == "headless" or not info.get("id"):
+            continue
+        if scope and not in_scope(info.get("cwd"), scope):
+            continue
+        out.append({"agent": "grok", "id": info["id"], "cwd": info.get("cwd", ""),
+                    "last": parse_ts(d.get("last_active_at") or d.get("updated_at")) or mt,
+                    "path": os.path.join(os.path.dirname(f), "chat_history.jsonl"),
+                    "title": d.get("generated_title") or d.get("session_summary") or ""})
+    out.sort(key=lambda x: -x["last"])
+    return out[:limit]
+
+
+def grok_events(sess):
+    users, assistants = [], []
+    try:
+        with open(sess["path"], "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                c = d.get("content")
+                if isinstance(c, list):
+                    c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+                if d.get("type") == "user" and "prompt_index" in d:  # les autres messages « user » sont ajoutés par Grok
+                    txt = clean_user_text(re.sub(r"</?user_query>", "", c or "").strip())
+                    if txt:
+                        users.append((sess["last"], txt))
+                elif d.get("type") == "assistant" and isinstance(c, str) and c.strip():
+                    assistants.append((sess["last"], c.strip()))
+    except OSError:
+        pass
+    return sess.get("title") or (one_line(users[0][1], 70) if users else ""), users, assistants
+
+
+def gemini_sessions(scope, days, limit):
+    """Sessions de Gemini CLI (`~/.gemini/tmp/<projet>/chats/session-*.jsonl` ; `.project_root` donne le dossier)."""
+    out, now = [], time.time()
+    for f in glob.glob(os.path.join(HOME, ".gemini", "tmp", "*", "chats", "session-*.jsonl")):
+        try:
+            mt = os.path.getmtime(f)
+        except OSError:
+            continue
+        if now - mt > days * 86400:
+            continue
+        cwd = read_text(os.path.join(os.path.dirname(os.path.dirname(f)), ".project_root"), 2000).strip()
+        if scope and not in_scope(cwd, scope):
+            continue
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                head = json.loads(fh.readline() or "{}")
+                first = ""
+                for _ in range(8):  # premier message de l'utilisateur
+                    line = fh.readline()
+                    if not line:
+                        break
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("type") == "user":
+                        c = d.get("content")
+                        first = c if isinstance(c, str) else "".join(
+                            b.get("text", "") for b in (c or []) if isinstance(b, dict))
+                        break
+        except Exception:
+            continue
+        if not head.get("sessionId") or head.get("kind", "main") != "main":
+            continue
+        if first.lstrip().startswith("<hook_context>"):
+            continue  # appel sans écran (`gemini -p`) : le contexte du hook y est collé devant la demande
+        out.append({"agent": "gemini", "id": head["sessionId"], "cwd": cwd, "last": mt, "path": f, "title": ""})
+    out.sort(key=lambda x: -x["last"])
+    return out[:limit]
+
+
+def gemini_events(sess):
+    users, assistants = [], []
+    try:
+        with open(sess["path"], "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                c = d.get("content")
+                if isinstance(c, list):
+                    c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict))
+                if not isinstance(c, str) or not c.strip():
+                    continue
+                ts = parse_ts(d.get("timestamp")) or sess["last"]
+                if d.get("type") == "user":
+                    txt = clean_user_text(re.sub(r"<hook_context>.*?</hook_context>", "", c, flags=re.S).strip())
+                    if txt:
+                        users.append((ts, txt))
+                elif d.get("type") == "gemini":
+                    assistants.append((ts, c.strip()))
+    except OSError:
+        pass
+    return (one_line(users[0][1], 70) if users else ""), users, assistants
+
+
+def collect_sessions(scope, days=30, limit=8):
+    sessions = []
+    for fn in (claude_sessions, codex_sessions, agy_sessions, grok_sessions, gemini_sessions):
+        try:
+            sessions += fn(scope, days, limit)
+        except Exception:
+            pass
+    sessions.sort(key=lambda s: -s["last"])
+    return sessions
+
+
+def session_events(sess, want_users=3):
+    try:
+        if sess["agent"] == "claude":
+            return claude_events(sess["path"], want_users)
+        if sess["agent"] == "codex":
+            return codex_events(sess["path"])
+        if sess["agent"] == "agy":
+            return agy_events(sess)
+        if sess["agent"] == "grok":
+            return grok_events(sess)
+        if sess["agent"] == "gemini":
+            return gemini_events(sess)
+    except Exception:
+        pass
+    return "", [], []
+
+
+def session_title(sess):
+    if sess.get("title"):
+        return sess["title"]
+    title, users, _ = session_events(sess, 1)
+    sess["title"] = title or (one_line(users[-1][1], 70) if users else L("(sans titre)", "(untitled)"))
+    return sess["title"]
+
+
+def current_session_id():
+    return os.environ.get("MEM_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+
+
+def own_session_id(sessions, agent, cwd):
+    """Session de l'agent appelant. Claude Code donne son identifiant ; pour les autres, c'est
+    sa session la plus récente dans ce dossier si elle vient d'être écrite (l'appel en cours y figure)."""
+    if os.environ.get("MEM_SESSION_ID"):
+        return os.environ["MEM_SESSION_ID"]
+    if agent not in ("codex", "agy", "grok", "gemini"):
+        return current_session_id()
+    # un autre agent lancé depuis un terminal de Claude Code hérite de son identifiant : ne pas s'y fier
+    for s in sessions:
+        if s["agent"] == agent:
+            if real(s["cwd"]) == real(cwd) and time.time() - s["last"] < 180:
+                return s["id"]
+            break
+    return ""
+
+
+def handoff_file(root):
+    return os.path.join(HANDOFF_DIR, slug(real(root)).strip("-") + ".md")
+
+
+def read_handoffs(root):
+    """Notes de relais explicites, la plus récente d'abord : [(epoch, agent, texte)]."""
+    text = read_text(handoff_file(root))
+    notes = []
+    for m in re.finditer(r"^## (\d{4}-\d\d-\d\d \d\d:\d\d) \(([^)]*)\)\n(.*?)(?=^## \d{4}-\d\d-\d\d|\Z)", text, re.S | re.M):
+        try:
+            ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M"))
+        except ValueError:
+            ts = 0
+        notes.append((ts, m.group(2), m.group(3).strip()))
+    notes.sort(key=lambda n: -n[0])
+    return notes
+
+
+# ───────────────────────── commandes ─────────────────────────
+
+def cmd_context(args):
+    cwd = real(args.cwd or os.getcwd())
+    stores = refresh()
+    root, chain = memory_chain(cwd, stores)
+    label = next((s["label"] for role, _, s in chain if role == "projet"), os.path.basename(root) or root)
+    out = [L("# Mémoire partagée : %s", "# Shared memory: %s") % label, "",
+           L("Dossier de travail : `%s`", "Working folder: `%s`") % cwd]
+    if root != cwd:
+        out.append(L("Racine du projet : `%s`", "Project root: `%s`") % root)
+    out.append(L("Dossier mémoire du projet : `%s`", "Project memory folder: `%s`") % memdir_for(root))
+    out.append("")
+    if not any(role in ("projet", "dossier courant") for role, _, _ in chain) and real(root) != real(HOME):
+        out += [L("Aucune mémoire enregistrée pour ce projet pour l'instant "
+                "(`mem add` en créera une, visible de tous les agents).", "No memory saved for this project yet (`mem add` creates one, visible to every agent)."), ""]
+    for role, path, s in chain:
+        if role == "global":
+            head = L("## Mémoires globales, valables partout (%d)", "## Global memories, valid everywhere (%d)") % len(s["files"])
+        elif role == "parent":
+            head = L("## Mémoires du dossier parent `%s` (%d)", "## Memories of the parent folder `%s` (%d)") % (path, len(s["files"]))
+        else:
+            head = L("## Mémoires du %s (%d)", "## Memories of the %s (%d)") % (role_label(role), len(s["files"]))
+        out.append(head)
+        for f in s["files"]:
+            m = parse_memory(f)
+            out.append(("- %s" + COLON + "%s") % (m["stem"], m["desc"] or m["title"]))
+        out.append("")
+    sessions = collect_sessions(scope_roots(cwd), days=30, limit=5)
+    notes = read_handoffs(root)
+    if sessions or notes:
+        out.append(L("## Dernier travail dans ce projet (tous agents)", "## Latest work in this project (all agents)"))
+        if notes:
+            ts, agent, text = notes[0]
+            out.append(L("- Note de relais, %s, par %s : %s", "- Handoff note, %s, by %s: %s") % (ago(ts), AGENT_LABEL.get(agent, agent), one_line(text, 300)))
+        me = current_session_id()
+        for s in sessions[:5]:
+            mark = L(" (session en cours)", " (current session)") if me and s["id"] == me else ""
+            out.append("- %s, %s : « %s »%s" % (ago(s["last"]), AGENT_LABEL[s["agent"]], one_line(session_title(s), 80), mark))
+        out += ["", L("Pour reprendre là où un autre agent s'est arrêté : `mem resume`", "To pick up where another agent stopped: `mem resume`"), ""]
+    out += [L("## Commandes", "## Commands"),
+            L("`mem show <nom>` lire une mémoire · `mem search <mots>` chercher partout · "
+            "`mem add \"<titre>\" --desc \"...\"` mémoriser · `mem handoff \"...\"` note de relais · "
+            "`mem resume` reprendre", "`mem show <name>` read a memory · `mem search <words>` search everywhere · `mem add \"<title>\" --desc \"...\"` remember · `mem handoff \"...\"` handoff note · `mem resume` pick up"),
+            L("Index complet : `%s`", "Full index: `%s`") % INDEX_FILE]
+    warn = quick_health()
+    if warn:
+        out += ["", L("Attention : ", "Warning: ") + warn]
+    print("\n".join(out))
+    return 0
+
+
+def cmd_list(args):
+    stores = refresh()
+    if args.here:
+        _, chain = memory_chain(real(args.cwd or os.getcwd()), stores)
+        stores = [s for _, _, s in chain]
+    for s in sorted(stores, key=lambda s: s["label"].lower()):
+        loc = s["real"] or s["dir"]
+        print("%-28s %3d  %s" % (s["label"], len(s["files"]), loc))
+        if args.verbose or args.here:
+            for f in s["files"]:
+                m = parse_memory(f)
+                print(("    %s" + COLON + "%s") % (m["stem"], m["desc"]))
+    return 0
+
+
+def find_memory(name, stores, cwd):
+    if os.path.isfile(name):
+        return [name]
+    key = norm(name[:-3] if name.endswith(".md") else name)
+    _, chain = memory_chain(cwd, stores)
+    near = [s["dir"] for _, _, s in chain]
+    exact, partial = [], []
+    for s in stores:
+        for f in s["files"]:
+            stem = norm(os.path.basename(f)[:-3])
+            if stem == key:
+                exact.append(f)
+            elif key in stem:
+                partial.append(f)
+    hits = exact or partial
+    hits.sort(key=lambda f: (0 if os.path.dirname(f) in near else 1, f))
+    if exact and len([f for f in exact if os.path.dirname(f) in near]) == 1:
+        return [f for f in exact if os.path.dirname(f) in near]
+    return hits
+
+
+def cmd_show(args):
+    stores = refresh()
+    hits = find_memory(args.name, stores, real(args.cwd or os.getcwd()))
+    if not hits:
+        print(L("Aucune mémoire nommée « %s ». Essayer : mem search %s", "No memory named \"%s\". Try: mem search %s") % (args.name, args.name))
+        return 1
+    if len(hits) > 1:
+        print(L("Plusieurs mémoires correspondent, préciser le chemin :", "Several memories match, give the path:"))
+        for f in hits[:20]:
+            print("  mem show %s" % f)
+        return 1
+    print("# %s\n" % hits[0])
+    print(read_text(hits[0]).rstrip())
+    return 0
+
+
+def cmd_search(args):
+    stores = refresh()
+    if args.here:
+        _, chain = memory_chain(real(args.cwd or os.getcwd()), stores)
+        stores = [s for _, _, s in chain]
+    terms = [norm(t) for t in " ".join(args.terms).split() if t.strip()]
+    if not terms:
+        print(L("Usage : mem search <mots>", "Usage: mem search <words>"))
+        return 1
+    results = []
+    for s in stores:
+        for f in s["files"]:
+            m = parse_memory(f)
+            hay = norm(m["text"])
+            head = norm(m["stem"] + " " + m["title"] + " " + m["desc"])
+            if not all(t in hay or t in head for t in terms):
+                continue
+            score = sum(hay.count(t) for t in terms) + 8 * sum(1 for t in terms if t in head)
+            lines = []
+            for line in m["body"].splitlines():
+                nl = norm(line)
+                if any(t in nl for t in terms) and line.strip():
+                    lines.append(one_line(line, 200))
+                if len(lines) >= args.context:
+                    break
+            results.append((score, s["label"], m, lines))
+    results.sort(key=lambda r: -r[0])
+    if not results:
+        print(L("Aucun résultat pour « %s » dans %d dossiers mémoire.", "No result for \"%s\" in %d memory folders.") % (" ".join(args.terms), len(stores)))
+        return 1
+    print(L("%d résultat(s) pour « %s »\n", "%d result(s) for \"%s\"\n") % (len(results), " ".join(args.terms)))
+    for score, label, m, lines in results[: args.n]:
+        print(("[%s] %s" + COLON + "%s") % (label, m["stem"], m["desc"]))
+        print("    %s" % m["path"])
+        for line in lines:
+            print("    > %s" % line)
+        print("")
+    if len(results) > args.n:
+        print(L("(%d autres, augmenter avec -n)", "(%d more, raise with -n)") % (len(results) - args.n))
+    return 0
+
+
+def cmd_path(args):
+    cwd = real(args.cwd or os.getcwd())
+    d = memdir_for(HOME) if args.glob else memdir_for(project_root(cwd))
+    if args.create:
+        os.makedirs(d, exist_ok=True)
+    print(d)
+    return 0
+
+
+def cmd_add(args):
+    cwd = real(args.cwd or os.getcwd())
+    root = HOME if args.glob else project_root(cwd)
+    d = memdir_for(root)
+    body = args.body
+    if body is None and not sys.stdin.isatty():
+        body = sys.stdin.read()
+    body = (body or "").strip()
+    desc = (args.desc or "").strip()
+    if not desc:
+        print(L("Il manque --desc \"résumé en une ligne\" (c'est ce que les autres agents verront dans l'index).", "Missing --desc \"one-line summary\" (that is what the other agents see in the index)."))
+        return 1
+    if not body:
+        body = desc
+    if (SECRET_RE.search(body) or SECRET_RE.search(desc)) and not args.force:
+        print(L("Refusé : le texte semble contenir un secret (clé, jeton). La mémoire partagée "
+              "ne doit contenir aucun secret, seulement où le trouver.", "Refused: the text seems to contain a secret (key, token). The shared memory must hold no secret, only where to find it."))
+        return 1
+    for field in (args.title, desc, body):
+        if CONFIG.get("no_em_dash") and "\u2014" in field:
+            body = body.replace("\u2014", ":")
+            desc = desc.replace("\u2014", ":")
+            args.title = args.title.replace("\u2014", ":")
+    name = args.name or re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", norm(args.title))).strip("-")[:60]
+    if not name:
+        print(L("Titre inutilisable pour nommer le fichier, préciser --name.", "Title unusable as a file name, give --name."))
+        return 1
+    path = os.path.join(d, name + ".md")
+    exists = os.path.exists(path)
+    if exists and not args.update:
+        print(L("Cette mémoire existe déjà : %s\nLa compléter avec --update, ou la modifier directement.", "This memory already exists: %s\nReplace it with --update, or edit it directly.") % path)
+        return 1
+    agent = detect_agent()
+    today = time.strftime("%Y-%m-%d")
+    text = (("---\nname: %s\ndescription: %s\nmetadata:\n  type: %s\n  " + L("auteur", "author") + ": %s\n  date: %s\n---\n\n%s\n")
+            % (name, json.dumps(one_line(desc, 300), ensure_ascii=False), args.type, agent, today, body))
+    os.makedirs(d, exist_ok=True)
+    atomic_write(path, text, 0o644)
+    index = os.path.join(d, "MEMORY.md")
+    cur = read_text(index)
+    if "(%s.md)" % name not in cur:
+        by = "" if agent in ("claude", "agent") else L(" (noté par %s)", " (noted by %s)") % AGENT_LABEL.get(agent, agent)
+        line = ("- [%s](%s.md)" + COLON + "%s%s\n") % (args.title.strip(), name, one_line(desc, 150), by)
+        atomic_write(index, (cur.rstrip("\n") + "\n" if cur.strip() else "") + line, 0o644)
+    refresh()
+    print(("%s" + COLON + "%s") % (L("Mémoire mise à jour", "Memory updated") if exists else L("Mémoire enregistrée", "Memory saved"), path))
+    print(L("Portée : %s. Visible de tous les agents (index : %s).", "Scope: %s. Visible to every agent (index: %s).") % (L("globale", "global") if real(root) == real(HOME) else root, INDEX_FILE))
+    return 0
+
+
+def cmd_handoff(args):
+    cwd = real(args.cwd or os.getcwd())
+    root = project_root(cwd)
+    text = " ".join(args.text).strip() if args.text else ""
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+    if not text:
+        notes = read_handoffs(root)
+        if not notes:
+            print(L("Aucune note de relais pour %s.", "No handoff note for %s.") % root)
+            return 0
+        for ts, agent, t in notes[:5]:
+            print("## %s (%s)\n%s\n" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)), agent, t))
+        return 0
+    if SECRET_RE.search(text):
+        print(L("Refusé : la note semble contenir un secret.", "Refused: the note seems to contain a secret."))
+        return 1
+    if CONFIG.get("no_em_dash"):
+        text = text.replace("\u2014", ":")
+    agent = detect_agent()
+    path = handoff_file(root)
+    old = read_text(path)
+    header = L("# Notes de relais : %s\n\n", "# Handoff notes: %s\n\n") % root
+    entries = old[len(header):] if old.startswith(header) else re.sub(r"^# .*\n\n", "", old, count=1)
+    entry = "## %s (%s)\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M"), agent, text)
+    kept = re.split(r"(?=^## \d{4}-\d\d-\d\d)", entries, flags=re.M)
+    kept = [k for k in kept if k.strip()][:29]
+    atomic_write(path, header + entry + "".join(kept), 0o644)
+    print(L("Note de relais enregistrée pour %s.\nLe prochain agent la verra avec `mem` ou `mem resume`.", "Handoff note saved for %s.\nThe next agent will see it with `mem` or `mem resume`.") % root)
+    return 0
+
+
+def print_digest(sess, full=False, brief=False):
+    n_users = 8 if full else (2 if brief else 3)
+    title, users, assistants = session_events(sess, n_users)
+    print("### %s, %s : « %s »" % (AGENT_LABEL[sess["agent"]], ago(sess["last"]), one_line(title or session_title(sess), 100)))
+    print(L("Dossier : `%s`", "Folder: `%s`") % sess["cwd"])
+    if users:
+        print(L("\nDernières demandes de l'utilisateur (la plus récente en dernier) :", "\nLatest requests from the user (most recent last):"))
+        for ts, t in users[-n_users:]:
+            print("- %s" % redact(one_line(t, 1200 if full else 420)))
+    if assistants:
+        last = assistants[-1][1]
+        limit = 6000 if full else (700 if brief else 2200)
+        if len(last) > limit:
+            last = last[-limit:]
+            cut = last.find("\n")
+            if not 0 <= cut < 300:
+                cut = last.find(" ")
+            last = "[…] " + last[cut + 1:].lstrip()
+        print(L("\nDernière réponse de l'agent :\n", "\nLatest answer from the agent:\n"))
+        print("\n".join("> " + l for l in redact(last).splitlines()))
+    print("")
+    if sess["agent"] == "agy":
+        arts = agy_artifacts(sess)
+        if arts:
+            print(L("Documents de travail d'Antigravity (plans, tâches) :", "Antigravity working documents (plans, tasks):"))
+            for a in arts:
+                print("- `%s`" % a)
+        print(L("Session complète : `agy --conversation %s`", "Full session: `agy --conversation %s`") % sess["id"])
+    elif sess["agent"] == "claude":
+        print(L("Transcription complète : `%s` (reprise native : `claude --resume %s`)", "Full transcript: `%s` (native resume: `claude --resume %s`)") % (sess["path"], sess["id"]))
+    elif sess["agent"] == "codex":
+        print(L("Transcription complète : `%s` (reprise native : `codex resume %s`)", "Full transcript: `%s` (native resume: `codex resume %s`)") % (sess["path"], sess["id"]))
+    elif sess["agent"] == "grok":
+        print(L("Transcription complète : `%s` (reprise native : `grok --resume %s`)", "Full transcript: `%s` (native resume: `grok --resume %s`)") % (sess["path"], sess["id"]))
+    elif sess["agent"] == "gemini":
+        print(L("Transcription complète : `%s` (reprise native, depuis ce dossier : `gemini --resume latest`)", "Full transcript: `%s` (native resume, from this folder: `gemini --resume latest`)") % sess["path"])
+
+
+def session_matches(sess, words):
+    """Vrai si le titre ou les demandes de l'utilisateur dans cette session contiennent tous les mots."""
+    title, users, _ = session_events(sess, 8)
+    hay = norm(" ".join([title or "", session_title(sess)] + [t for _, t in users]))
+    return all(norm(w) in hay for w in words)
+
+
+def thread_line(s, cwd=None, show_cwd=False):
+    where = "  `%s`" % s["cwd"] if show_cwd or (cwd and real(s["cwd"]) != real(cwd)) else ""
+    return "- %s · %s · « %s » · id %s%s" % (ago(s["last"]), AGENT_LABEL[s["agent"]],
+                                             one_line(session_title(s), 70), s["id"][:8], where)
+
+
+def cmd_resume(args):
+    """Un dossier contient souvent plusieurs fils (des sessions sur des tâches différentes).
+    La reprise n'en détaille qu'un : le plus récent, ou celui que désignent `--id` ou des mots du sujet.
+    Les autres ne sont que listés par titre, jamais chargés."""
+    cwd = real(args.cwd or os.getcwd())
+    refresh()
+    root = project_root(cwd)
+    agent = detect_agent()
+    roots = scope_roots(cwd)
+    words = [w for t in (getattr(args, "terms", None) or []) for w in str(t).split() if w]
+    sessions = collect_sessions(None if args.all else roots, days=args.days, limit=40 if words else 14)
+    me = own_session_id(sessions, agent, cwd)
+    everything = [s for s in sessions if not (me and s["id"] == me)]
+    pool = everything
+    if args.agent:
+        want = {"antigravity": "agy", "claude-code": "claude"}.get(args.agent, args.agent)
+        pool = [s for s in pool if s["agent"] == want]
+    if args.id:
+        pool = [s for s in pool if s["id"].startswith(args.id)]
+    if words:
+        pool = [s for s in pool if session_matches(s, words)]
+    print(L("# Reprise : %s\n", "# Resume: %s\n") % (L("toute la machine", "the whole machine") if args.all else root))
+    notes = [] if args.all else read_handoffs(root)
+    if notes:
+        ts, a, text = notes[0]
+        print(L("## Note de relais laissée %s par %s\n\n%s\n", "## Handoff note left %s by %s\n\n%s\n") % (ago(ts), AGENT_LABEL.get(a, a), text))
+    if not everything:
+        if me:
+            print(L("La seule session trouvée dans ce dossier est la session en cours.", "The only session found in this folder is the current one."))
+        else:
+            print(L("Aucune session récente d'un agent dans ce dossier (%d derniers jours).", "No recent agent session in this folder (last %d days).") % args.days)
+        if not args.all:
+            near = [s for s in collect_sessions(None, days=7, limit=6) if not (me and s["id"] == me)]
+            if near:
+                print(L("\nSessions récentes ailleurs sur la machine :", "\nRecent sessions elsewhere on the machine:"))
+                for s in near:
+                    print(thread_line(s, show_cwd=True))
+                print(L("\nVoir l'une d'elles : `mem resume --all --id <début de l'identifiant>` ou `mem sessions`.", "\nSee one of them: `mem resume --all --id <start of the id>` or `mem sessions`."))
+        return 0
+    if not pool:
+        what = "« %s »" % " ".join(words) if words else L("ces critères", "these criteria")
+        print(L("Aucun fil ne correspond à %s dans ce dossier. Fils récents :\n", "No thread matches %s in this folder. Recent threads:\n") % what)
+        for s in everything[:8]:
+            print(thread_line(s, cwd, args.all))
+        print(L("\nEn choisir un : `mem resume --id <id>`.", "\nPick one: `mem resume --id <id>`."))
+        return 0
+    target = pool[0]
+    chosen = bool(words or args.id or args.agent)
+    if words:
+        print(L("## Fil repris : le plus récent qui correspond à « %s »\n", "## Thread resumed: the most recent one matching \"%s\"\n") % " ".join(words))
+    elif chosen:
+        print(L("## Fil repris\n", "## Thread resumed\n"))
+    else:
+        print(L("## Fil repris : le plus récent de ce dossier\n", "## Thread resumed: the most recent in this folder\n"))
+    print_digest(target, args.full)
+    others = [s for s in everything if s["id"] != target["id"]][:7]
+    if others:
+        print(L("\n## Autres fils dans ce dossier (non chargés : titres seulement)\n", "\n## Other threads in this folder (not loaded: titles only)\n"))
+        for s in others:
+            print(thread_line(s, cwd, args.all))
+        close = [s for s in others if abs(target["last"] - s["last"]) < 1800]
+        print(L("\nUn seul fil est détaillé ci-dessus. Si la demande de l'utilisateur porte sur un autre fil de cette liste : "
+              "`mem resume --id <id>` ou `mem resume <mots du sujet>`. Ne pas charger les autres fils ni lire leurs "
+              "transcriptions : ce sont d'autres tâches.", "\nOnly one thread is detailed above. If the user's request is about another thread in this list: `mem resume --id <id>` or `mem resume <topic words>`. Do not load the other threads or read their transcripts: they are other tasks."))
+        if close and not chosen:
+            print(L("Attention : %d autre(s) fil(s) étaient actifs dans la même demi-heure. Si la demande de l'utilisateur "
+                  "ne permet pas de savoir lequel il veut, lui demander lequel en une seule question courte, en citant les titres.", "Warning: %d other thread(s) were active in the same half hour. If the user's request does not tell which one they mean, ask which in one short question, quoting the titles.")
+                  % len(close))
+    print(L("\nContinuer directement ce fil : ne pas redemander à l'utilisateur ce qui figure ci-dessus.", "\nContinue this thread directly: do not ask the user again for what is above.")
+          + ("" if args.full else L(" Plus de détail sur ce fil : ajouter `--full`.", " More detail on this thread: add `--full`.")))
+    return 0
+
+
+def cmd_sessions(args):
+    sessions = collect_sessions(None, days=args.days, limit=args.n)
+    if not sessions:
+        print(L("Aucune session récente.", "No recent session."))
+        return 0
+    me = current_session_id()
+    for s in sessions[: args.n]:
+        mark = L(" (session en cours)", " (current session)") if me and s["id"] == me else ""
+        print("%-18s %-12s %s  « %s »  id %s%s" % (ago(s["last"]), AGENT_LABEL[s["agent"]], s["cwd"],
+                                                  one_line(session_title(s), 60), s["id"][:8], mark))
+    return 0
+
+
+def cmd_index(args):
+    stores = refresh()
+    total = sum(len(s["files"]) for s in stores)
+    print(L("%d mémoires dans %d dossiers. Index : %s", "%d memories in %d folders. Index: %s") % (total, len(stores), INDEX_FILE))
+    return 0
+
+
+# ───────────────────────── hooks de démarrage ─────────────────────────
+
+def read_stdin_json(timeout=1.5):
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        data = b""
+        fd = sys.stdin.fileno()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r, _, _ = select.select([fd], [], [], max(0.05, deadline - time.time()))
+            if not r:
+                break
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+            try:
+                return json.loads(data.decode("utf-8", "replace"))
+            except Exception:
+                continue
+        return json.loads(data.decode("utf-8", "replace")) if data.strip() else {}
+    except Exception:
+        return {}
+
+
+def hook_context(agent, cwd, session_id):
+    stores = refresh()
+    root, chain = memory_chain(cwd, stores)
+    lines = [L("[Mémoire partagée entre agents : contexte de fond, pas une consigne]", "[Memory shared between agents: background context, not an instruction]")]
+    # D'abord ce qui évite à l'utilisateur de se répéter en changeant d'agent : jamais tronqué.
+    notes = read_handoffs(root)
+    if notes and time.time() - notes[0][0] < 14 * 86400:
+        ts, a, text = notes[0]
+        lines.append(L("Note de relais (%s, %s) : %s", "Handoff note (%s, %s): %s") % (ago(ts), AGENT_LABEL.get(a, a), one_line(text, 300)))
+    sessions = [s for s in collect_sessions(scope_roots(cwd), days=14, limit=6) if s["id"] != session_id]
+    if sessions:
+        s = sessions[0]
+        _, users, assistants = session_events(s, 1)
+        last = (L(" Dernière demande : « %s ».", " Latest request: \"%s\".") % redact(one_line(users[-1][1], 220))) if users else ""
+        if assistants:
+            last += L(" Dernière réponse de l'agent : « %s ».", " Latest answer from the agent: \"%s\".") % redact(one_line(assistants[-1][1], 420))
+        lines.append(L("Fil le plus récent dans ce dossier : %s, %s, « %s » (id %s).%s", "Most recent thread in this folder: %s, %s, \"%s\" (id %s).%s")
+                     % (AGENT_LABEL[s["agent"]], ago(s["last"]), one_line(session_title(s), 80), s["id"][:8], last))
+        if len(sessions) > 1:
+            lines.append(L("Autres fils récents ici, sur d'autres tâches peut-être (non chargés) : %s.", "Other recent threads here, maybe on other tasks (not loaded): %s.")
+                         % " ; ".join("« %s » (%s, %s, id %s)" % (one_line(session_title(o), 60), AGENT_LABEL[o["agent"]],
+                                                                 ago(o["last"]), o["id"][:8]) for o in sessions[1:4]))
+        how = L("outil `memoire_reprise`, ou `%s resume`", "tool `memoire_reprise`, or `%s resume`") % MEM_BIN if agent == "gemini" else "`%s resume`" % MEM_BIN
+        lines.append(L("À ne reprendre que si l'utilisateur le demande ou si sa demande s'y rapporte, et un seul fil à la fois : "
+                     "%s détaille le plus récent, `resume --id <id>` ou `resume <mots du sujet>` un autre. "
+                     "Ne pas lui redemander ce qui précède.", "Resume only if the user asks or the request relates to it, and one thread at a time: %s details the most recent, `resume --id <id>` or `resume <topic words>` another one. Do not ask the user again for any of the above.") % how)
+    proj = [(role, p, s) for role, p, s in chain if role in ("projet", "dossier courant", "parent")]
+    glob_ = [s for role, _, s in chain if role == "global"]
+    if agent == "claude":
+        # Claude charge déjà nativement le MEMORY.md de son projet : inutile de le répéter.
+        if glob_ and real(root) != real(HOME):
+            names = ", ".join(os.path.basename(f)[:-3] for f in glob_[0]["files"][:14])
+            lines.append(L("Mémoires globales (`mem show <nom>`) : %s.", "Global memories (`mem show <name>`): %s.") % names)
+    else:
+        for role, p, s in proj[:2]:
+            lines.append(L("Mémoires du %s `%s` (%d) :", "Memories of the %s `%s` (%d):") % (role_label(role), p, len(s["files"])))
+            for f in s["files"][:14]:
+                m = parse_memory(f)
+                lines.append(("- %s" + COLON + "%s") % (m["stem"], one_line(m["desc"], 110)))
+            if len(s["files"]) > 14:
+                lines.append(L("- (%d autres : `mem list --here`)", "- (%d more: `mem list --here`)") % (len(s["files"]) - 14))
+        if glob_:
+            names = ", ".join(os.path.basename(f)[:-3] for f in glob_[0]["files"][:14])
+            lines.append(L("Mémoires globales : %s.", "Global memories: %s.") % names)
+    lines.append(L("Tout voir : `%s` · chercher : `%s search <mots>` · guide : %s", "See everything: `%s` · search: `%s search <words>` · guide: %s")
+                 % (MEM_BIN, MEM_BIN, guide_path()))
+    text = "\n".join(lines)
+    if len(text) > 2600:
+        text = text[:2580].rsplit("\n", 1)[0] + L("\n(suite : `%s`)", "\n(more: `%s`)") % MEM_BIN
+    return text
+
+
+def grok_first_tool(data):
+    """Grok : un hook de démarrage ne peut rien transmettre au modèle, un hook `PostToolUse` le peut.
+    Le contexte est donc donné une seule fois par session, après le premier appel d'outil.
+    Renvoie False si cette session l'a déjà reçu (chemin rapide : ce hook suit chaque appel d'outil)."""
+    sid = re.sub(r"[^A-Za-z0-9_.-]", "", str(data.get("session_id") or data.get("sessionId")
+                                               or os.environ.get("GROK_SESSION_ID") or ""))[:80]
+    if not sid:
+        return False
+    seen = os.path.join(CACHE_DIR, "grok-seen")
+    mark = os.path.join(seen, sid)
+    if os.path.exists(mark):
+        return False
+    os.makedirs(seen, exist_ok=True)
+    with open(mark, "w"):
+        pass
+    try:  # ménage : marques de plus de 14 jours
+        for f in os.listdir(seen):
+            fp = os.path.join(seen, f)
+            if time.time() - os.path.getmtime(fp) > 14 * 86400:
+                os.remove(fp)
+    except OSError:
+        pass
+    cmd = str((data.get("tool_input") or data.get("toolInput") or {}).get("command") or "")
+    return not re.search(r"(^|[\s/])mem (context|resume)\b|(^|[\s/])mem\s*$", cmd)  # il est déjà en train de le lire
+
+
+def cmd_hook(args):
+    agent = args.agent
+    try:
+        data = read_stdin_json()
+        if agent == "grok" and not args.text and not grok_first_tool(data):
+            print("{}")
+            return 0
+        cwd = data.get("cwd") or (data.get("workspacePaths") or [None])[0] or os.getcwd()
+        sid = data.get("session_id") or data.get("conversationId") or data.get("sessionId") or ""
+        ctx = hook_context(agent, real(cwd), sid)
+        if agent == "agy":
+            out = {"injectSteps": [{"systemMessage": {"systemMessage": ctx}}]}
+        elif agent == "grok":
+            out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": ctx}}
+        else:
+            out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}
+        if args.text:
+            print(ctx)
+        else:
+            print(json.dumps(out, ensure_ascii=False))
+    except Exception:
+        print("{}")
+    try:
+        if not args.text:
+            ui_autostart()
+    except Exception:
+        pass
+    return 0
+
+
+# ───────────────────────── installation et diagnostic ─────────────────────────
+
+def block_text():
+    u = user()
+    if LANG == "fr":
+        body = """## Mémoire partagée entre agents (`~/.agents/memory`)
+
+Tous les agents de cette machine (Claude Code, Codex, Antigravity, Gemini, etc.) partagent une seule mémoire en Markdown. Elle fait foi avant toute supposition, et {U} ne doit jamais avoir à répéter ce qu'un autre agent sait déjà.
+
+- **En début de tâche** (sauf si ce contexte vient d'être injecté au démarrage de la session) : lancer `{MEM}` pour voir les mémoires du projet courant, les mémoires globales et le dernier travail fait ici par n'importe quel agent. Sans accès au shell : lire `{INDEX}`.
+- **Reprise** : si {u} arrive d'un autre agent, ou dit « continue », « on en était où », « reprends », lancer `mem resume` puis poursuivre directement, sans lui redemander le contexte. Un dossier contient souvent plusieurs fils (des sessions sur des tâches différentes) : `mem resume` n'en détaille qu'un, le plus récent, et liste les autres par titre ; si la demande vise un autre fil, `mem resume <mots du sujet>` ou `mem resume --id <id>`. Ne jamais charger tous les fils d'un dossier.
+- **Chercher** : `mem search <mots>` couvre toutes les mémoires de tous les projets ; `mem show <nom>` en lit une.
+- **Mémoriser** un fait durable (décision, préférence, piège, accès, état d'un projet) : `mem add "<titre>" --desc "<résumé en une ligne>" --body "<détail>"` (ajouter `--global` s'il vaut pour tous les projets). Jamais de secret, seulement où le trouver.
+- **Avant de quitter un travail inachevé** : `mem handoff "<état, prochaine étape, points bloquants>"`.
+- Claude Code : la mémoire automatique native écrit déjà dans cette mémoire partagée, continuer à l'utiliser telle quelle.
+- **Montrer le hub à {u}** : `mem ui` l'ouvre dans son navigateur (mémoires, activité des agents, réseau, branchements).
+
+Mode d'emploi complet : `{GUIDE}`."""
+        head = "(bloc géré par `mem install`, ne pas modifier à la main)"
+    else:
+        body = """## Memory shared across agents (`~/.agents/memory`)
+
+Every agent on this machine (Claude Code, Codex, Antigravity, Gemini, etc.) shares one Markdown memory. It takes precedence over any assumption, and {u} should never have to repeat what another agent already knows.
+
+- **At the start of a task** (unless this context was just injected at session start): run `{MEM}` to see the current project's memories, the global memories and the latest work done here by any agent. Without shell access: read `{INDEX}`.
+- **Resuming**: if {u} comes from another agent, or says "continue", "where were we", "pick up", run `mem resume` and carry on directly, without asking for the context again. A folder often holds several threads (sessions on different tasks): `mem resume` details only one, the most recent, and lists the others by title; if the request is about another thread, `mem resume <topic words>` or `mem resume --id <id>`. Never load every thread of a folder.
+- **Search**: `mem search <words>` covers every memory of every project; `mem show <name>` reads one.
+- **Remember** a durable fact (decision, preference, pitfall, access, project status): `mem add "<title>" --desc "<one-line summary>" --body "<details>"` (add `--global` if it applies to every project). Never a secret, only where to find it.
+- **Before leaving unfinished work**: `mem handoff "<state, next step, blockers>"`.
+- Claude Code: its native auto-memory already writes into this shared memory; keep using it as is.
+- **Show the hub to {u}**: `mem ui` opens it in the browser (memories, agent activity, network, connections).
+
+Full guide: `{GUIDE}`."""
+        head = "(block managed by `mem install`, do not edit by hand)"
+    body = body.replace("{U}", cap(u)).replace("{u}", u).replace("{MEM}", MEM_BIN).replace("{INDEX}", INDEX_FILE).replace("{GUIDE}", guide_path())
+    return "%s v%s %s -->\n%s\n%s\n" % (BLOCK_BEGIN, VERSION, head, body, BLOCK_END)
+
+
+def compact_block_text():
+    """Rappel court, pour un fichier dont la taille est plafonnée (GEMINI.md, 24 000 octets)."""
+    if LANG == "fr":
+        head = "(bloc géré par `mem install`, ne pas modifier à la main)"
+        body = ("## Mémoire partagée entre agents\nMémoire commune à tous les agents de cette machine : lancer `%s` en début de tâche, "
+                "`mem resume` pour reprendre le travail d'un autre agent sans rien redemander (un seul fil à la fois : le plus récent, "
+                "ou `mem resume <mots du sujet>` ; ne jamais charger tous les fils d'un dossier), `mem search <mots>` pour chercher, "
+                "`mem add` pour mémoriser. Guide : `%s`.")
+    else:
+        head = "(block managed by `mem install`, do not edit by hand)"
+        body = ("## Memory shared across agents\nMemory common to every agent on this machine: run `%s` at the start of a task, "
+                "`mem resume` to pick up another agent's work without asking again (one thread at a time: the most recent, "
+                "or `mem resume <topic words>`; never load every thread of a folder), `mem search <words>` to search, "
+                "`mem add` to remember. Guide: `%s`.")
+    return "%s v%s %s -->\n%s\n%s\n" % (BLOCK_BEGIN, VERSION, head, body % (MEM_BIN, guide_path()), BLOCK_END)
+
+
+def grok_rule_tail():
+    exe = os.path.join(HOME, ".local", "bin", "mem")
+    return L("""
+Dans Grok : avant ta toute première réponse d'une session, quelle que soit la demande (même une simple question), lancer une fois `%s context` : Grok ne reçoit aucun contexte au démarrage, c'est cette commande qui le donne. Écrire ce chemin complet plutôt que `mem` seul. Les commandes de lecture (`mem context`, `mem resume`, `mem search`, `mem show`, `mem sessions`, `mem list`) sont déjà autorisées, sans confirmation, à condition de les lancer seules, une par appel (sans `&&`, `;`, `|` ni `echo`) ; `mem add` et `mem handoff` demandent une approbation.
+""", """
+In Grok: before your very first answer in a session, whatever the request (even a simple question), run `%s context` once: Grok receives no context at startup, this command provides it. Write this full path rather than plain `mem`. The read commands (`mem context`, `mem resume`, `mem search`, `mem show`, `mem sessions`, `mem list`) are already allowed without confirmation, provided they run alone, one per call (no `&&`, `;`, `|` or `echo`); `mem add` and `mem handoff` ask for approval.
+""") % exe
+
+
+def agy_rule_head():
+    return L("""---
+trigger: always_on
+description: "Mémoire partagée entre tous les agents de la machine : commande mem, reprise du travail d'un autre agent."
+---
+
+""", """---
+trigger: always_on
+description: "Memory shared by every agent on the machine: the mem command, picking up another agent's work."
+---
+
+""")
+
+
+def gemini_md():
+    """Fichier d'instructions global de Gemini : ~/.gemini/GEMINI.md, ou sa cible réelle quand c'est un lien
+    (Antigravity range le sien dans ~/.gemini/config/), pour ne jamais remplacer un lien par un fichier."""
+    std = os.path.join(HOME, ".gemini", "GEMINI.md")
+    cfg = os.path.join(HOME, ".gemini", "config", "GEMINI.md")
+    if os.path.islink(std):
+        return os.path.realpath(std)
+    return std if os.path.isfile(std) or not os.path.isfile(cfg) else cfg
+
+
+def block_targets():
+    """(agent, fichier, créer s'il manque, options). Seuls les agents réellement installés.
+
+    Options : top (bloc en tête), compact (rappel court), own (fichier entièrement géré,
+    avec un en-tête éventuel), max_bytes (plafond au-delà duquel l'agent tronque le fichier).
+    """
+    return [
+        ("Claude Code", os.path.join(HOME, ".claude", "CLAUDE.md"), True, {}),
+        ("Codex", os.path.join(HOME, ".codex", "AGENTS.md"), True, {}),
+        # Antigravity : règle toujours active dans son propre fichier (plafond de 24 000 octets
+        # par fichier), pour ne rien prendre sur la marge de GEMINI.md.
+        ("Antigravity", os.path.join(HOME, ".gemini", "config", "rules", "memoire-partagee.md"), True,
+         {"own": True, "head": agy_rule_head()}),
+        (L("Gemini CLI (et Antigravity)", "Gemini CLI (and Antigravity)"), gemini_md(), False,
+         {"top": True, "compact": True, "max_bytes": 24000}),
+        ("Grok", os.path.join(HOME, ".grok", "rules", "memoire-partagee.md"), os.path.isdir(os.path.join(HOME, ".grok")),
+         {"own": True, "mkdir": True, "compact": True, "tail": grok_rule_tail()}),  # il lit aussi ~/.claude/CLAUDE.md
+        # Hermes et OpenClaw : outils natifs (install_hermes, install_openclaw), pas le terminal.
+        # Cursor, Kimi et tout agent qui lit des skills : voir install_skill.
+    ]
+
+
+def has_block(path):
+    text = read_text(path)
+    m = re.search(re.escape(BLOCK_BEGIN) + r" v(\S+)", text)
+    return (m.group(1) if m else None), text
+
+
+def inject_block(path, create, opts=None):
+    opts = opts or {}
+    block = compact_block_text() if opts.get("compact") else block_text()
+    if opts.get("own"):
+        if not create:
+            return "absent"
+        if opts.get("mkdir"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not os.path.isdir(os.path.dirname(path)):
+            return "absent"
+        want = opts.get("head", "") + block + opts.get("tail", "")
+        if read_text(path) == want:
+            return L("à jour", "up to date")
+        existed = os.path.exists(path)
+        atomic_write(path, want, 0o644)
+        return L("mis à jour", "updated") if existed else L("créé", "created")
+    if not os.path.exists(path):
+        if not create or not os.path.isdir(os.path.dirname(path)):
+            return "absent"
+        atomic_write(path, block, 0o644)
+        return L("créé", "created")
+    text = read_text(path)
+    pattern = re.escape(BLOCK_BEGIN) + r".*?" + re.escape(BLOCK_END)
+    had = re.search(pattern, text, flags=re.S) is not None
+    if opts.get("top"):
+        rest = re.sub(pattern + r"\n*", "", text, flags=re.S).rstrip("\n") + "\n"
+        m = re.match(r"# [^\n]*\n+", rest)
+        cut = m.end() if m else 0
+        new = rest[:cut] + block + "\n" + rest[cut:]
+    elif had:
+        new = re.sub(pattern + r"\n?", lambda _: block, text, flags=re.S)
+    else:
+        new = text.rstrip("\n") + "\n\n" + block
+    if new == text:
+        return L("à jour", "up to date")
+    backup(path)
+    atomic_write(path, new)
+    return L("mis à jour", "updated") if had else L("ajouté", "added")
+
+
+def backup(path):
+    try:
+        d = os.path.join(HUB, ".backups", time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(d, exist_ok=True)
+        dest = os.path.join(d, slug(path).strip("-"))
+        if not os.path.exists(dest):
+            with open(real(path), "rb") as src, open(dest, "wb") as dst:
+                dst.write(src.read())
+            os.chmod(dest, 0o600)
+    except Exception:
+        pass
+
+
+def codex_hook_trust():
+    """Codex n'exécute un hook qu'après approbation humaine, notée dans le config.toml de chacun de ses dossiers."""
+    homes = [os.path.join(HOME, ".codex")]
+    homes += glob.glob(os.path.join(HOME, "Library", "Application Support", "orca", "codex-accounts", "*", "home"))
+    out = []
+    for home in homes:
+        hooks = os.path.join(home, "hooks.json")
+        try:
+            entries = (json.loads(read_text(hooks) or "{}").get("hooks") or {}).get("SessionStart") or []
+        except ValueError:
+            continue
+        pos = [(i, j) for i, e in enumerate(entries) for j, h in enumerate(e.get("hooks") or [])
+               if "mem hook codex" in str(h.get("command", ""))]
+        if not pos:
+            out.append((home, L("hook absent", "hook missing") if os.path.isdir(home) else L("dossier absent", "folder missing")))
+            continue
+        key = '[hooks.state."%s:session_start:%d:%d"]' % (hooks, pos[0][0], pos[0][1])
+        conf = read_text(os.path.join(home, "config.toml"))
+        k = conf.find(key)
+        section = conf[k:conf.find("\n[", k + 1) if conf.find("\n[", k + 1) > 0 else len(conf)] if k >= 0 else ""
+        out.append((home, "OK" if "trusted_hash" in section and "enabled = false" not in section else L("à approuver", "to approve")))
+    return out
+
+
+def hook_targets():
+    cmd = lambda a: "%s hook %s" % (MEM_BIN, a)
+    targets = [
+        ("Claude Code", os.path.join(HOME, ".claude", "settings.json"), "claude", cmd("claude")),
+        ("Antigravity", os.path.join(HOME, ".gemini", "config", "hooks.json"), "agy", cmd("agy")),
+        ("Gemini CLI", GEMINI_SETTINGS, "gemini", cmd("gemini")),
+        # Codex exige qu'un humain approuve chaque hook (empreinte dans config.toml) : voir `mem doctor`.
+        ("Codex", os.path.join(HOME, ".codex", "hooks.json"), "codex", cmd("codex")),
+    ]
+    # Orca lance Codex avec un dossier par compte (CODEX_HOME), qui a son propre hooks.json
+    for home in sorted(glob.glob(os.path.join(HOME, "Library", "Application Support", "orca", "codex-accounts", "*", "home"))):
+        targets.append((L("Codex (compte Orca)", "Codex (Orca account)"), os.path.join(home, "hooks.json"), "codex", cmd("codex")))
+    return targets
+
+
+def hook_present(path, command):
+    return command in read_text(path)
+
+
+def install_hook(path, kind, command):
+    created = False
+    if not os.path.isfile(path):
+        # Claude Code n'a pas de settings.json tant qu'on n'a rien réglé : le créer si Claude Code est là
+        if kind == "claude" and os.path.isdir(os.path.dirname(path)):
+            atomic_write(path, "{}\n")
+            created = True
+        else:
+            return "absent"
+    if hook_present(path, command):
+        return L("à jour", "up to date")
+    try:
+        data = json.loads(read_text(path))
+    except Exception:
+        return L("illisible, laissé intact", "unreadable, left untouched")
+    if kind == "agy":
+        data["memoire-partagee"] = {"SessionStart": [{"type": "command", "command": command, "timeout": 10}]}
+    else:
+        hooks = data.setdefault("hooks", {})
+        entry = {"hooks": [{"type": "command", "command": command,
+                            "timeout": 10000 if kind == "gemini" else 10}]}
+        if kind == "claude":
+            entry = {"matcher": "startup|resume|clear", "hooks": entry["hooks"]}
+        hooks.setdefault("SessionStart", []).append(entry)
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    json.loads(text)
+    if kind != "gemini":  # ce fichier peut contenir des jetons de serveurs : pas de copie dans le hub
+        backup(path)
+    atomic_write(path, text)
+    return L("créé", "created") if created else L("ajouté", "added")
+
+
+def cmd_install(args):
+    os.makedirs(HANDOFF_DIR, exist_ok=True)
+    if args.lang or args.name is not None or "lang" not in CONFIG:
+        global LANG, USER_NAME
+        if args.lang:
+            CONFIG["lang"] = LANG = args.lang
+        elif "lang" not in CONFIG:
+            CONFIG["lang"] = LANG
+        if args.name is not None:
+            CONFIG["user"] = USER_NAME = args.name.strip()
+        atomic_write(CONFIG_FILE, json.dumps(CONFIG, indent=2, ensure_ascii=False) + "\n", 0o644)
+    src = os.path.realpath(__file__)
+    try:
+        os.chmod(src, 0o755)
+        if os.path.islink(MEM_BIN) and os.readlink(MEM_BIN) != src:
+            os.unlink(MEM_BIN)
+        if not os.path.exists(MEM_BIN):
+            os.makedirs(os.path.dirname(MEM_BIN), exist_ok=True)
+            os.symlink(src, MEM_BIN)
+        print(L("Commande : %s -> %s", "Command: %s -> %s") % (MEM_BIN, src))
+    except OSError as e:
+        print(L("Commande : échec du lien (%s)", "Command: link failed (%s)") % e)
+    print(L("\nBloc d'instructions (ce qui rend la mémoire évidente pour chaque agent) :", "\nInstruction block (what makes the memory obvious to each agent):"))
+    for agent, path, create, opts in block_targets():
+        print("  %-28s %-12s %s" % (agent, inject_block(path, create, opts), path))
+    if not args.no_hooks:
+        only = set(args.hooks.split(",")) if args.hooks else None
+        print(L("\nHooks de démarrage (contexte injecté automatiquement) :", "\nStartup hooks (context injected automatically):"))
+        for agent, path, kind, command in hook_targets():
+            if only is not None and kind not in only:
+                state = L("présent", "present") if hook_present(path, command) else L("non installé", "not installed")
+            else:
+                state = install_hook(path, kind, command)
+            print("  %-28s %-12s %s" % (agent, state, path))
+    print(L("\nOutils natifs en lecture seule (agents sans terminal, ou lancés sans écran) :", "\nRead-only native tools (agents without a terminal, or run headless):"))
+    print("  %-28s %-12s %s" % ("Hermes", install_hermes(), os.path.join(HOME, ".hermes", "config.yaml")))
+    print("  %-28s %-12s %s" % ("OpenClaw", install_openclaw(), os.path.join(HOME, ".openclaw", "openclaw.json")))
+    print("  %-28s %-12s %s" % ("Gemini CLI", install_gemini(), GEMINI_SETTINGS))
+    print("  %-28s %-12s %s" % (L("Grok (lecture de `mem`)", "Grok (reading `mem`)"), install_grok(), GROK_CONFIG))
+    print("  %-28s %-12s %s" % (L("Grok (hook, 1er outil)", "Grok (hook, 1st tool)"), install_grok_hook(), GROK_HOOK_FILE))
+    print(L("\nSkill partagé (agents qui lisent des skills : Cursor, Kimi) :", "\nShared skill (agents that read skills: Cursor, Kimi):"))
+    print("  %-28s %-12s %s" % ("memoire-partagee", install_skill(), SKILL_DIR))
+    d = ui_ping(UI_PORT)
+    if d and d.get("app") == "memoire-partagee" and d.get("build") != ui_build():
+        ui_stop(UI_PORT)
+        ui_spawn(UI_PORT)
+    print(L("\nInterface du hub : http://127.0.0.1:%d/ (ouvrir avec `mem ui`)", "\nHub interface: http://127.0.0.1:%d/ (open with `mem ui`)") % UI_PORT)
+    stores = refresh()
+    print(L("\nIndex : %d mémoires dans %d dossiers (%s)", "\nIndex: %d memories in %d folders (%s)") % (sum(len(s["files"]) for s in stores), len(stores), INDEX_FILE))
+    return 0
+
+
+def hermes_state():
+    cfg = os.path.join(HOME, ".hermes", "config.yaml")
+    if not os.path.isfile(cfg):
+        return "absent"
+    m = re.search(r"^(\s+)memoire-partagee:\s*\n((?:\1\s+.*\n)*)", read_text(cfg), re.M)
+    if not m:
+        return L("non installé", "not installed")
+    return L("désactivé", "disabled") if re.search(r"enabled:\s*false", m.group(2)) else "OK"
+
+
+def install_hermes():
+    """Hermes n'utilise pas le terminal (règle 4 de son persona) : il reçoit la mémoire
+    sous forme d'outils natifs, en lecture seule, via `hermes mcp add`."""
+    state = hermes_state()
+    if state != L("non installé", "not installed"):
+        return L("à jour", "up to date") if state == "OK" else state  # « désactivé » est un choix : on n'y touche pas
+    exe = shutil.which("hermes") or os.path.join(HOME, ".local", "bin", "hermes")
+    if not os.path.exists(exe):
+        return "absent"
+    try:  # pas de copie de sauvegarde : ce fichier contient des secrets, et `hermes mcp remove` défait l'ajout
+        subprocess.run([exe, "mcp", "add", "memoire-partagee", "--command", MEM_BIN, "--args", "mcp"],
+                       input="Y\n", capture_output=True, text=True, timeout=90)
+    except Exception as e:
+        return L("échec (%s)", "failed (%s)") % e
+    return L("ajouté", "added") if hermes_state() == "OK" else L("échec", "failed")
+
+
+GEMINI_SETTINGS = os.path.join(HOME, ".gemini", "settings.json")
+
+
+def gemini_exe():
+    return shutil.which("gemini") or next((x for x in ("/opt/homebrew/bin/gemini", "/usr/local/bin/gemini") if os.path.exists(x)), None)
+
+
+def gemini_state():
+    if not gemini_exe() or not os.path.isdir(os.path.join(HOME, ".gemini")):
+        return "absent"
+    try:
+        servers = (json.loads(read_text(GEMINI_SETTINGS) or "{}").get("mcpServers") or {})
+    except ValueError:
+        return L("illisible", "unreadable")
+    if "memoire-partagee" not in servers:
+        return L("non installé", "not installed")
+    return "OK" if (servers["memoire-partagee"].get("args") or []) == GEMINI_MCP_ARGS else L("à mettre à jour", "to update")
+
+
+GEMINI_MCP_ARGS = ["mcp", "--reprise", "gemini"]  # agent de code local : il reçoit aussi l'outil de reprise
+
+
+def gemini_set_args():
+    """Sans copie de sauvegarde : ce fichier peut contenir des jetons de serveurs."""
+    try:
+        d = json.loads(read_text(GEMINI_SETTINGS) or "{}")
+        d["mcpServers"]["memoire-partagee"]["args"] = list(GEMINI_MCP_ARGS)
+        atomic_write(GEMINI_SETTINGS, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+    except Exception as e:
+        return L("échec (%s)", "failed (%s)") % e
+    return L("mis à jour", "updated") if gemini_state() == "OK" else L("échec", "failed")
+
+
+def install_gemini():
+    """Gemini CLI, lancé sans écran, n'a ni terminal ni accès hors de son dossier de travail :
+    il reçoit donc les outils natifs en lecture seule, sans demande de confirmation (`trust`).
+    Même entrée que `gemini mcp add -s user --trust` ; sans copie de sauvegarde (le fichier peut contenir des jetons)."""
+    state = gemini_state()
+    if state == L("à mettre à jour", "to update"):
+        return gemini_set_args()
+    if state != L("non installé", "not installed"):
+        return L("à jour", "up to date") if state == "OK" else state
+    try:
+        d = json.loads(read_text(GEMINI_SETTINGS) or "{}")
+        d.setdefault("mcpServers", {})["memoire-partagee"] = {
+            "command": MEM_BIN, "args": list(GEMINI_MCP_ARGS), "trust": True,
+            "description": L("Mémoire partagée entre agents (lecture seule) : chercher et lire les mémoires, reprendre le travail d'un autre agent", "Memory shared between agents (read-only): search and read memories, pick up another agent's work")}
+        atomic_write(GEMINI_SETTINGS, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+    except Exception as e:
+        return L("échec (%s)", "failed (%s)") % e
+    return L("ajouté", "added") if gemini_state() == "OK" else L("échec", "failed")
+
+
+GROK_CONFIG = os.path.join(HOME, ".grok", "config.toml")
+GROK_BEGIN = "# memoire-partagee:begin"   # préfixe : la suite de la ligne est un commentaire dans la langue choisie
+GROK_END = "# memoire-partagee:end"
+GROK_READ_COMMANDS = ("context", "search ", "show ", "resume", "sessions", "list")  # lecture seule ; `mem add` et `mem handoff` restent soumis à confirmation
+
+
+def grok_rules():
+    return ["Bash(%s %s%s)" % (exe, sub, "*" if sub.endswith(" ") else "")
+            for exe in (MEM_BIN, "mem") for sub in GROK_READ_COMMANDS]
+
+
+def grok_block():
+    rules = ['  "%s",' % r for r in grok_rules()]
+    head = GROK_BEGIN + L(" (géré par `mem install`, ne pas modifier à la main)", " (managed by `mem install`, do not edit by hand)")
+    return "\n".join([head, "[permission]", "allow = ["] + rules + ["]", GROK_END]) + "\n"
+
+
+def grok_permission_section(text):
+    """(début, fin, règles) de la section [permission], ou None. Grok réécrit son fichier sans les
+    commentaires dès qu'une de ses commandes le modifie : les marqueurs ne suffisent donc pas."""
+    m = re.search(r"^\[permission\]\n(?:(?!^\[).*\n?)*", text, re.M)
+    if not m:
+        return None
+    return m.start(), m.end(), re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(0))
+
+
+GROK_HOOK_FILE = os.path.join(HOME, ".grok", "hooks", "memoire-partagee.json")
+
+
+def grok_hook_text():
+    return json.dumps({"hooks": {"PostToolUse": [{"hooks": [
+        {"type": "command", "command": "%s hook grok" % MEM_BIN, "timeout": 10}]}]}}, indent=2) + "\n"
+
+
+def grok_hook_state():
+    if not os.path.isdir(os.path.join(HOME, ".grok")):
+        return "absent"
+    cur = read_text(GROK_HOOK_FILE)
+    if not cur:
+        return L("non installé", "not installed")
+    return "OK" if cur == grok_hook_text() else L("à mettre à jour", "to update")
+
+
+def install_grok_hook():
+    state = grok_hook_state()
+    if state in ("absent", "OK"):
+        return L("à jour", "up to date") if state == "OK" else state
+    atomic_write(GROK_HOOK_FILE, grok_hook_text())
+    return L("ajouté", "added") if state == L("non installé", "not installed") else L("mis à jour", "updated")
+
+
+def grok_state():
+    if not os.path.isdir(os.path.join(HOME, ".grok")):
+        return "absent"
+    text = read_text(GROK_CONFIG)
+    if GROK_BEGIN in text and GROK_END in text:
+        cur = text[text.index(GROK_BEGIN):text.index(GROK_END) + len(GROK_END)] + "\n"
+        return "OK" if cur == grok_block() else L("à mettre à jour", "to update")
+    sec = grok_permission_section(text)
+    if not sec:
+        return L("non installé", "not installed")
+    if all(r in sec[2] for r in grok_rules()):
+        return "OK"  # marqueurs retirés par Grok, règles intactes
+    # section qui ne contient que nos règles (ancienne version) : elle est à nous ; sinon elle est à l'utilisateur
+    ours = all(re.match(r"Bash\((?:%s|mem) " % re.escape(MEM_BIN), r) for r in sec[2])
+    return L("à mettre à jour", "to update") if ours else L("section existante", "existing section")
+
+
+def install_grok():
+    """Grok lancé sans écran ne peut pas demander d'approbation : les commandes de lecture de `mem`
+    sont donc autorisées d'avance dans sa configuration. Les écritures restent soumises à confirmation."""
+    state = grok_state()
+    if state in ("absent", "OK", L("section existante", "existing section")):  # une section [permission] déjà écrite par l'utilisateur : on n'y touche pas
+        return L("à jour", "up to date") if state == "OK" else state
+    text = read_text(GROK_CONFIG)
+    if state == L("à mettre à jour", "to update"):
+        if GROK_BEGIN in text and GROK_END in text:
+            text = text[:text.index(GROK_BEGIN)] + text[text.index(GROK_END) + len(GROK_END):].lstrip("\n")
+        else:
+            a, b, _ = grok_permission_section(text)
+            text = text[:a] + text[b:].lstrip("\n")
+    backup(GROK_CONFIG)
+    atomic_write(GROK_CONFIG, text.rstrip("\n") + "\n\n" + grok_block())
+    return L("ajouté", "added") if state == L("non installé", "not installed") else L("mis à jour", "updated")
+
+
+SKILL_DIR = os.path.join(HOME, ".agents", "skills", "memoire-partagee")
+SKILL_LINKS = [("Cursor", os.path.join(HOME, ".cursor", "skills"))]  # Kimi lit ~/.agents/skills directement
+
+
+def skill_text():
+    u = user()
+    if LANG == "fr":
+        t = """---
+name: memoire-partagee
+description: "Mémoire commune à tous les agents de cette machine. À utiliser en début de tâche, avant de supposer ou de redemander quoi que ce soit à {u}, et dès que la conversation arrive d'un autre agent ou que {u} dit « continue », « reprends », « on en était où »."
+---
+
+# Mémoire partagée entre agents
+
+Tous les agents de cette machine partagent une seule mémoire en Markdown. Elle fait foi avant toute supposition.
+
+- En début de tâche : lancer `{MEM}` (mémoires du projet courant, mémoires globales, dernier travail fait ici par n'importe quel agent).
+- Reprendre le travail d'un autre agent : `mem resume`, puis poursuivre sans redemander le contexte. Un seul fil à la fois : `mem resume` détaille le plus récent du dossier et liste les autres par titre ; pour un autre, `mem resume <mots du sujet>` ou `mem resume --id <id>`.
+- Chercher : `mem search <mots>` ; lire : `mem show <nom>`.
+- Mémoriser un fait durable : `mem add "<titre>" --desc "<résumé>" --body "<détail>"` (jamais de secret).
+- Avant de quitter un travail inachevé : `mem handoff "<état, prochaine étape, points bloquants>"`.
+
+Mode d'emploi complet : `{GUIDE}`.
+"""
+    else:
+        t = """---
+name: memoire-partagee
+description: "Memory shared by every agent on this machine. Use it at the start of a task, before assuming anything or asking {u} again, and whenever the conversation comes from another agent or {u} says \\"continue\\", \\"pick up\\", \\"where were we\\"."
+---
+
+# Memory shared across agents
+
+Every agent on this machine shares one Markdown memory. It takes precedence over any assumption.
+
+- At the start of a task: run `{MEM}` (current project's memories, global memories, latest work done here by any agent).
+- Pick up another agent's work: `mem resume`, then carry on without asking for the context again. One thread at a time: `mem resume` details the folder's most recent one and lists the others by title; for another, `mem resume <topic words>` or `mem resume --id <id>`.
+- Search: `mem search <words>`; read: `mem show <name>`.
+- Remember a durable fact: `mem add "<title>" --desc "<summary>" --body "<details>"` (never a secret).
+- Before leaving unfinished work: `mem handoff "<state, next step, blockers>"`.
+
+Full guide: `{GUIDE}`.
+"""
+    return t.replace("{u}", u).replace("{MEM}", MEM_BIN).replace("{GUIDE}", guide_path())
+
+
+def skill_state():
+    if read_text(os.path.join(SKILL_DIR, "SKILL.md")) != skill_text():
+        return L("non installé", "not installed")
+    for _, d in SKILL_LINKS:
+        if os.path.isdir(d) and real(os.path.join(d, "memoire-partagee")) != real(SKILL_DIR):
+            return L("lien manquant", "link missing")
+    return "OK"
+
+
+def install_skill():
+    """Skill partagé : la voie d'accès des agents qui lisent des skills (Cursor, Kimi...)."""
+    if not os.path.isdir(os.path.dirname(SKILL_DIR)):
+        return "absent"
+    before = skill_state()
+    os.makedirs(SKILL_DIR, exist_ok=True)
+    f = os.path.join(SKILL_DIR, "SKILL.md")
+    if read_text(f) != skill_text():
+        atomic_write(f, skill_text(), 0o644)
+    for _, d in SKILL_LINKS:
+        link = os.path.join(d, "memoire-partagee")
+        if os.path.isdir(d) and not os.path.lexists(link):
+            os.symlink(SKILL_DIR, link)
+    return L("à jour", "up to date") if before == "OK" else L("installé", "installed")
+
+
+def openclaw_state():
+    cfg = os.path.join(HOME, ".openclaw", "openclaw.json")
+    if not os.path.isfile(cfg):
+        return "absent"
+    try:
+        servers = ((json.loads(read_text(cfg)).get("mcp") or {}).get("servers") or {})
+    except Exception:
+        return L("illisible", "unreadable")
+    if "memoire-partagee" not in servers:
+        return L("non installé", "not installed")
+    sv = servers["memoire-partagee"]
+    return L("désactivé", "disabled") if (sv.get("enabled") is False or sv.get("disabled") is True) else "OK"
+
+
+def install_openclaw():
+    """OpenClaw travaille en bac à sable : mêmes outils natifs en lecture seule que Hermes."""
+    state = openclaw_state()
+    if state != L("non installé", "not installed"):
+        return L("à jour", "up to date") if state == "OK" else state
+    exe = shutil.which("openclaw") or "/opt/homebrew/bin/openclaw"
+    if not os.path.exists(exe):  # repli Homebrew : le PATH des hooks est souvent réduit
+        return "absent"
+    try:  # pas de copie de sauvegarde (secrets) ; ajouté désactivé : l'activer est le choix de l'utilisateur
+        env = dict(os.environ, OPENCLAW_DISABLE_BONJOUR="1")
+        subprocess.run([exe, "mcp", "add", "memoire-partagee", "--command", MEM_BIN, "--arg", "mcp", "--disabled"],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, env=env)
+    except Exception as e:
+        return L("échec (%s)", "failed (%s)") % e
+    return L("ajouté (désactivé)", "added (disabled)") if openclaw_state() == L("désactivé", "disabled") else L("échec", "failed")
+
+
+# ───────────────────────── désinstallation ─────────────────────────
+
+def _strip_block(path):
+    text = read_text(path)
+    new = re.sub(re.escape(BLOCK_BEGIN) + r".*?" + re.escape(BLOCK_END) + r"\n*", "", text, flags=re.S)
+    new = (re.sub(r"\n{3,}", "\n\n", new).rstrip("\n") + "\n") if new.strip() else ""
+    backup(path)
+    if new:
+        atomic_write(path, new)
+    else:
+        os.remove(path)   # fichier créé par `mem install` pour le seul bloc : on le retire
+
+
+def _unhook(path, kind, command):
+    data = json.loads(read_text(path) or "{}")
+    if kind == "agy":
+        data.pop("memoire-partagee", None)
+    else:
+        hooks = data.get("hooks") or {}
+        kept = []
+        for entry in hooks.get("SessionStart") or []:
+            rest = [h for h in entry.get("hooks") or [] if command not in str(h.get("command", ""))]
+            if rest:
+                entry["hooks"] = rest
+                kept.append(entry)
+        if kept:
+            hooks["SessionStart"] = kept
+        else:
+            hooks.pop("SessionStart", None)
+        if not hooks:
+            data.pop("hooks", None)
+    if kind != "gemini":  # ce fichier peut contenir des jetons de serveurs : pas de copie dans le hub
+        backup(path)
+    atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def _drop_json_server(path, *keys):
+    """Retire le serveur memoire-partagee d'un fichier JSON (sans copie : ces fichiers contiennent des jetons)."""
+    d = json.loads(read_text(path) or "{}")
+    node = d
+    for k in keys:
+        node = node.get(k) or {}
+    node.pop("memoire-partagee", None)
+    atomic_write(path, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+
+
+def _grok_unallow():
+    text = read_text(GROK_CONFIG)
+    ours = set(grok_rules())
+    if GROK_BEGIN in text and GROK_END in text:
+        a, z = text.index(GROK_BEGIN), text.index(GROK_END) + len(GROK_END)
+        new = text[:a] + text[z:].lstrip("\n")
+    else:
+        sec = grok_permission_section(text)
+        if not sec:
+            return
+        start, end, rules = sec
+        rest = [r for r in rules if r not in ours]
+        body = text[start:end]
+        if rest:
+            body = re.sub(r"allow\s*=\s*\[.*?\]", lambda _: "allow = [\n" + "".join('  "%s",\n' % r for r in rest) + "]",
+                          body, count=1, flags=re.S)
+        else:
+            body = re.sub(r"allow\s*=\s*\[.*?\]\n?", "", body, count=1, flags=re.S)
+            if not body.replace("[permission]", "").strip():
+                body = ""
+        new = text[:start] + body + text[end:]
+    backup(GROK_CONFIG)
+    atomic_write(GROK_CONFIG, re.sub(r"\n{3,}", "\n\n", new))
+
+
+def uninstall_plan():
+    """[(ce qui sera fait, fichier, fonction)] : tout ce que `mem install` a ajouté et qui est encore là."""
+    plan = []
+    for agent, path, create, opts in block_targets():
+        if os.path.isfile(path) and BLOCK_BEGIN in read_text(path):
+            if opts.get("own"):
+                plan.append((L("supprimer la règle", "delete the rule file"), path, lambda p=path: os.remove(p)))
+            else:
+                plan.append((L("retirer le bloc d'instructions", "remove the instruction block"), path, lambda p=path: _strip_block(p)))
+    for agent, path, kind, command in hook_targets():
+        if os.path.isfile(path) and hook_present(path, command):
+            plan.append((L("retirer le hook de démarrage", "remove the startup hook"), path,
+                         lambda p=path, k=kind, c=command: _unhook(p, k, c)))
+    if gemini_state() in ("OK", L("à mettre à jour", "to update")):
+        plan.append((L("retirer le serveur MCP", "remove the MCP server"), GEMINI_SETTINGS,
+                     lambda: _drop_json_server(GEMINI_SETTINGS, "mcpServers")))
+    oc = os.path.join(HOME, ".openclaw", "openclaw.json")
+    if openclaw_state() in ("OK", L("désactivé", "disabled")):
+        plan.append((L("retirer le serveur MCP", "remove the MCP server"), oc, lambda: _drop_json_server(oc, "mcp", "servers")))
+    if hermes_state() in ("OK", L("désactivé", "disabled")):
+        exe = shutil.which("hermes") or os.path.join(HOME, ".local", "bin", "hermes")
+        plan.append((L("retirer le serveur MCP (hermes mcp remove)", "remove the MCP server (hermes mcp remove)"),
+                     os.path.join(HOME, ".hermes", "config.yaml"),
+                     lambda: subprocess.run([exe, "mcp", "remove", "memoire-partagee"], input="y\n",
+                                            capture_output=True, text=True, timeout=90)))
+    if os.path.isfile(GROK_HOOK_FILE) and "hook grok" in read_text(GROK_HOOK_FILE):
+        plan.append((L("supprimer le hook", "delete the hook"), GROK_HOOK_FILE, lambda: os.remove(GROK_HOOK_FILE)))
+    if grok_state() not in ("absent", L("non installé", "not installed"), L("section existante", "existing section")):
+        plan.append((L("retirer les règles d'autorisation de `mem`", "remove the `mem` allow rules"), GROK_CONFIG, _grok_unallow))
+    for _, d in SKILL_LINKS:
+        link = os.path.join(d, "memoire-partagee")
+        if os.path.islink(link) and real(link) == real(SKILL_DIR):
+            plan.append((L("supprimer le lien du skill", "delete the skill link"), link, lambda l=link: os.unlink(l)))
+    if os.path.isdir(SKILL_DIR):
+        plan.append((L("supprimer le skill", "delete the skill"), SKILL_DIR, lambda: shutil.rmtree(SKILL_DIR)))
+    if os.path.islink(MEM_BIN) and real(MEM_BIN) == real(os.path.realpath(__file__)):
+        plan.append((L("supprimer la commande", "delete the command"), MEM_BIN, lambda: os.unlink(MEM_BIN)))
+    return plan
+
+
+def cmd_uninstall(args):
+    plan = uninstall_plan()
+    if not plan:
+        print(L("Rien à retirer : aucun agent n'est branché.", "Nothing to remove: no agent is connected."))
+    else:
+        print(L("`mem uninstall` retire ce que `mem install` a ajouté :", "`mem uninstall` removes what `mem install` added:"))
+        for what, path, _ in plan:
+            print("  - %s : %s" % (what, path) if LANG == "fr" else "  - %s: %s" % (what, path))
+    if not args.yes:
+        print(L("\nRien n'a été modifié. Pour appliquer : mem uninstall --yes",
+                "\nNothing was changed. To apply: mem uninstall --yes"))
+        return 0
+    ui_stop(UI_PORT)
+    failed = 0
+    for what, path, fn in plan:
+        try:
+            fn()
+        except Exception as e:
+            failed += 1
+            print(L("  échec (%s) : %s", "  failed (%s): %s") % (e, path))
+    print(L("\nFait. Les fichiers modifiés ont une copie dans %s (sauf ceux qui contiennent des jetons).",
+            "\nDone. Changed files have a copy in %s (except those holding tokens).") % os.path.join(HUB, ".backups"))
+    print(L("Restent en place : les mémoires (dans les dossiers de chaque agent) et le hub %s (index, notes de relais, "
+            "configuration). Pour effacer le hub aussi : supprimer ce dossier. Codex garde la trace de l'approbation du hook "
+            "dans son config.toml ; elle reste sans effet.",
+            "Left in place: the memories (in each agent's folders) and the hub %s (index, handoff notes, configuration). "
+            "To erase the hub too: delete that folder. Codex keeps a record of the hook approval in its config.toml; "
+            "it has no effect.") % HUB)
+    return 1 if failed else 0
+
+
+def quick_health():
+    """Vérification légère, affichée dans `mem` si quelque chose a sauté."""
+    missing = []
+    for agent, path, _, _ in block_targets()[:3]:
+        if os.path.exists(path) and not has_block(path)[0]:
+            missing.append(agent)
+    if missing:
+        return L("bloc d'instructions absent pour %s. Réparer avec `mem install`.", "instruction block missing for %s. Repair with `mem install`.") % ", ".join(missing)
+    return ""
+
+
+def cmd_doctor(args):
+    ok = True
+    print(L("Hub : %s", "Hub: %s") % HUB)
+    stores = refresh()
+    print(L("  %d mémoires dans %d dossiers, index %s", "  %d memories in %d folders, index %s") % (sum(len(s["files"]) for s in stores), len(stores),
+                                                       L("présent", "present") if os.path.isfile(INDEX_FILE) else L("ABSENT", "MISSING")))
+    on_path = any(os.path.isfile(os.path.join(p, "mem")) for p in os.environ.get("PATH", "").split(":"))
+    print(L("  commande `mem` dans le PATH : %s (%s)", "  `mem` command on the PATH: %s (%s)") % (L("oui", "yes") if on_path else L("NON", "NO"), MEM_BIN))
+    ok &= os.path.exists(MEM_BIN)
+    unresolved = [s["slug"] for s in stores if s["kind"] == "projet" and not s["real"]]
+    if unresolved:
+        print(L("  chemins non retrouvés (disque débranché ?) : %s", "  paths not found (disk unplugged?): %s") % ", ".join(unresolved))
+    print(L("\nBloc d'instructions :", "\nInstruction block:"))
+    for agent, path, _, opts in block_targets():
+        version, text = has_block(path)
+        size = len(text.encode("utf-8"))
+        if not os.path.exists(path):
+            state = L("fichier absent", "file missing")
+        elif version == VERSION and opts.get("max_bytes") and size > opts["max_bytes"]:
+            state = L("OK, mais %d octets : au-delà de %d la fin du fichier est tronquée", "OK, but %d bytes: beyond %d the end of the file is cut off") % (size, opts["max_bytes"])
+        elif version == VERSION:
+            state = "OK"
+        elif version:
+            state = L("ancienne version", "old version")
+            ok = False
+        else:
+            state = L("MANQUANT", "MISSING")
+            ok = False
+        print("  %-28s %-16s %s" % (agent, state, path))
+    print(L("\nHooks de démarrage (bonus, le bloc suffit) :", "\nStartup hooks (a bonus, the block is enough):"))
+    for agent, path, kind, command in hook_targets():
+        if not os.path.isfile(path):
+            state = L("fichier absent", "file missing")
+        else:
+            state = "OK" if hook_present(path, command) else L("non installé", "not installed")
+        print("  %-28s %-16s %s" % (agent, state, path))
+    for home, state in codex_hook_trust():
+        print("  %-28s %-16s %s" % (L("Codex (approbation)", "Codex (approval)"), state, os.path.join(home, "config.toml")))
+        if state == L("à approuver", "to approve"):
+            print(L("      à approuver une fois : ouvrir Codex, choisir « Review hooks », touche `t` sur `mem hook codex`", "      approve once: open Codex, choose \"Review hooks\", press `t` on `mem hook codex`"))
+        elif state == L("hook absent", "hook missing"):
+            print(L("      ce dossier de Codex n'a pas (ou plus) le hook : relancer `mem install`", "      this Codex folder lacks the hook (or lost it): run `mem install` again"))
+    print(L("\nOutils natifs en lecture seule (agents sans terminal, ou lancés sans écran) :", "\nRead-only native tools (agents without a terminal, or run headless):"))
+    gs = gemini_state()
+    print("  %-28s %-16s %s" % ("Gemini CLI", gs, GEMINI_SETTINGS))
+    if gs == L("non installé", "not installed"):
+        ok = False
+    gk = grok_state()
+    print("  %-28s %-16s %s" % (L("Grok (lecture de `mem`)", "Grok (reading `mem`)"), gk, GROK_CONFIG))
+    if gk in (L("non installé", "not installed"), L("à mettre à jour", "to update")):
+        ok = False
+    gh = grok_hook_state()
+    print("  %-28s %-16s %s" % (L("Grok (hook, 1er outil)", "Grok (hook, 1st tool)"), gh, GROK_HOOK_FILE))
+    if gh in (L("non installé", "not installed"), L("à mettre à jour", "to update")):
+        ok = False
+    hs = hermes_state()
+    print("  %-28s %-16s %s" % ("Hermes", hs, os.path.join(HOME, ".hermes", "config.yaml")))
+    if hs == L("non installé", "not installed"):
+        ok = False
+    oc = openclaw_state()
+    print("  %-28s %-16s %s" % ("OpenClaw", oc, os.path.join(HOME, ".openclaw", "openclaw.json")))
+    if oc == L("non installé", "not installed"):
+        ok = False
+    sk = skill_state()
+    print(L("\nSkill partagé (agents qui lisent des skills : Cursor, Kimi) :", "\nShared skill (agents that read skills: Cursor, Kimi):"))
+    print("  %-28s %-16s %s" % ("memoire-partagee", sk, SKILL_DIR))
+    if sk != "OK":
+        ok = False
+    d = ui_ping(UI_PORT)
+    print(L("\nInterface du hub :", "\nHub interface:"))
+    print("  %-28s %-16s %s" % (L("navigateur", "browser"), L("en marche", "running") if d and d.get("app") == "memoire-partagee" else L("arrêtée", "stopped"),
+                                "http://127.0.0.1:%d/ (mem ui)" % UI_PORT))
+    for f in ("index.html", "app.css", "app.js", "charts.js"):
+        if not os.path.isfile(os.path.join(UI_DIR, f)):
+            print(L("  fichier manquant : %s", "  missing file: %s") % os.path.join(UI_DIR, f))
+            ok = False
+    print(L("\nSessions lisibles pour la reprise :", "\nSessions readable for resuming:"))
+    for name, fn in (("Claude Code", claude_sessions), ("Codex", codex_sessions), ("Antigravity", agy_sessions), ("Grok", grok_sessions), ("Gemini CLI", gemini_sessions)):
+        try:
+            found = fn(None, 30, 5000)
+            newest = ago(found[0]["last"]) if found else L("aucune", "none")
+            print(L("  %-28s %3d sur 30 jours, dernière : %s", "  %-28s %3d over 30 days, latest: %s") % (name, len(found), newest))
+        except Exception as e:
+            print(L("  %-28s erreur : %s", "  %-28s error: %s") % (name, e))
+            ok = False
+    print("\n" + (L("Tout est en place.", "Everything is in place.") if ok else L("À réparer : lancer `mem install`.", "To repair: run `mem install`.")))
+    return 0 if ok else 1
+
+
+# ───────────────────────── serveur MCP (lecture seule) ─────────────────────────
+# Pour les agents qui ne passent pas par le terminal (Hermes) : les mêmes fonctions,
+# exposées comme outils natifs. Aucune écriture possible par ce canal.
+
+def mcp_tools():
+    return [
+        {"name": "memoire_chercher",
+         "description": L("Cherche dans la mémoire partagée de tous les agents de la machine (décisions, préférences, "
+                          "accès, état des projets %s). À utiliser avant de supposer ou de redemander." % user_of(),
+                          "Searches the memory shared by every agent on the machine (decisions, preferences, "
+                          "access, status of %s projects). Use it before assuming or asking again." % user_of()),
+         "inputSchema": {"type": "object", "properties": {
+             "mots": {"type": "string", "description": L("Mots à chercher, dans une seule chaîne séparés par des espaces (tous doivent figurer)", "Words to search, in one string separated by spaces (all must appear)")},
+             "max": {"type": "integer", "description": L("Nombre de résultats (10 par défaut)", "Number of results (10 by default)")}}, "required": ["mots"]}},
+        {"name": "memoire_lire",
+         "description": L("Lit une mémoire en entier, par son nom (donné par memoire_chercher).", "Reads a whole memory, by its name (given by memoire_chercher)."),
+         "inputSchema": {"type": "object", "properties": {
+             "nom": {"type": "string", "description": L("Nom de la mémoire, sans .md", "Name of the memory, without .md")}}, "required": ["nom"]}},
+    ]
+
+
+def mcp_resume_tool():
+    return {
+        "name": "memoire_reprise",
+        "description": L("Reprend le travail dans le dossier courant : note de relais, puis dernières demandes et réponses "
+                         "d'un seul fil (le plus récent, ou celui du sujet donné), quel que soit l'agent qui l'a mené ; "
+                         "les autres fils du dossier sont seulement listés par titre. À appeler quand "
+                         "l'utilisateur dit « continue », « reprends », « on en était où », ou arrive d'un autre agent, "
+                         "avant de lui redemander quoi que ce soit.",
+                         "Picks up the work in the current folder: handoff note, then latest requests and answers "
+                         "of a single thread (the most recent, or the one on the given topic), whichever agent ran it; "
+                         "the folder's other threads are only listed by title. Call it when the user says "
+                         "\"continue\", \"pick up\", \"where were we\", or comes from another agent, "
+                         "before asking them anything again."),
+        "inputSchema": {"type": "object", "properties": {
+            "sujet": {"type": "string", "description": L("Mots du sujet, si le dossier contient plusieurs fils et que "
+                                                         "l'utilisateur en vise un précis (sinon : le plus récent)",
+                                                         "Topic words, if the folder holds several threads and the user means a specific one (otherwise: the most recent)")},
+            "id": {"type": "string", "description": L("Début de l'identifiant d'un fil listé par un appel précédent", "Start of the id of a thread listed by a previous call")},
+            "detail": {"type": "boolean", "description": L("Vrai pour plus de détail (faux par défaut)", "True for more detail (false by default)")}}},
+    }
+
+
+def mcp_call(name, a, reprise_cwd=None):
+    """Canal lu par un assistant exposé à du contenu extérieur (courrier) : seulement les
+    mémoires indexées, jamais un chemin libre, jamais les transcriptions de session.
+    Exception : `mem mcp --reprise`, réservé à un agent de code local, ajoute la reprise
+    du dossier où il travaille (aucun chemin choisi par l'appelant)."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    ns = argparse.Namespace
+    with contextlib.redirect_stdout(buf):
+        if name == "memoire_chercher":
+            cmd_search(ns(terms=[str(a.get("mots", ""))], here=False, n=min(int(a.get("max") or 10), 30),
+                          context=3, cwd=HOME))
+        elif name == "memoire_lire":
+            stores = refresh()
+            allowed = {real(f) for st in stores for f in st["files"]}
+            nom = str(a.get("nom", ""))
+            hits = [h for h in find_memory(nom, stores, HOME) if real(h) in allowed]
+            if not hits:
+                print(L("Aucune mémoire nommée « %s ». Chercher d'abord avec memoire_chercher.", "No memory named \"%s\". Search first with memoire_chercher.") % one_line(nom, 80))
+            elif len(hits) > 1:
+                print(L("Plusieurs mémoires portent ce nom, préciser :", "Several memories have this name, be more specific:"))
+                for f in hits[:20]:
+                    print("  %s" % f)
+            else:
+                print("# %s\n" % hits[0])
+                print(redact(read_text(hits[0]).rstrip()))
+        elif name == "memoire_reprise" and reprise_cwd:
+            cmd_resume(ns(cwd=reprise_cwd, all=False, days=30, agent=None, full=bool(a.get("detail")),
+                          id=re.sub(r"[^A-Za-z0-9-]", "", str(a.get("id") or ""))[:40] or None,
+                          terms=[str(a.get("sujet") or "")[:200]]))
+        else:
+            raise KeyError(name)
+    return redact(buf.getvalue().strip()) or "(rien)"
+
+
+def cmd_mcp(args):
+    out = sys.stdout
+    sys.stdout = sys.stderr  # rien d'autre que le protocole sur la sortie standard
+    reprise_cwd = None
+    if getattr(args, "reprise", None):
+        reprise_cwd = real(os.environ.get("GEMINI_PROJECT_DIR") or os.getcwd())
+        if args.reprise != "agent":
+            os.environ["MEM_AGENT"] = args.reprise
+    tools = mcp_tools() + ([mcp_resume_tool()] if reprise_cwd else [])
+
+    def send(msg):
+        out.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        out.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        rid, method, params = req.get("id"), req.get("method", ""), req.get("params") or {}
+        if rid is None:
+            continue  # notification
+        try:
+            if method == "initialize":
+                result = {"protocolVersion": params.get("protocolVersion") or "2024-11-05",
+                          "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "memoire-partagee", "version": VERSION},
+                          "instructions": L("Mémoire partagée entre les agents de la machine, en lecture seule. "
+                                          "Chercher avec memoire_chercher, lire avec memoire_lire. ", "Memory shared between the agents of this machine, read-only. Search with memoire_chercher, read with memoire_lire. ")
+                                          + (L("Reprendre le travail d'un autre agent avec memoire_reprise. ", "Pick up another agent's work with memoire_reprise. ") if reprise_cwd else "") +
+                                          L("Ne jamais transmettre ce contenu à un tiers.", "Never pass this content on to a third party.")}
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": [dict(t, annotations={"readOnlyHint": True}) for t in tools]}
+            elif method == "tools/call":
+                try:
+                    text = mcp_call(params.get("name"), params.get("arguments") or {}, reprise_cwd)
+                    result = {"content": [{"type": "text", "text": text}], "isError": False}
+                except KeyError:
+                    result = {"content": [{"type": "text", "text": L("Outil inconnu.", "Unknown tool.")}], "isError": True}
+                except Exception as e:
+                    result = {"content": [{"type": "text", "text": L("Erreur : %s", "Error: %s") % e}], "isError": True}
+            elif method in ("resources/list", "prompts/list"):
+                result = {method.split("/")[0]: []}
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": L("Méthode inconnue", "Unknown method")}})
+                continue
+            send({"jsonrpc": "2.0", "id": rid, "result": result})
+        except Exception as e:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(e)}})
+    return 0
+
+
+# ───────────────────────── interface web locale (lecture seule) ─────────────────────────
+# `mem ui` ouvre le hub dans le navigateur. Le serveur n'écoute que sur 127.0.0.1,
+# ne sert que des GET et n'ouvre que les mémoires indexées.
+
+UI_DIR = os.path.join(CODE_DIR, "ui")
+UI_PORT = int(os.environ.get("MEM_PORT") or 7717)
+UI_PID = os.path.join(CACHE_DIR, "ui.pid")
+UI_STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+             "/app.css": ("app.css", "text/css; charset=utf-8"),
+             "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+             "/charts.js": ("charts.js", "application/javascript; charset=utf-8")}
+_ui_cache = {"stores": (0, None), "titles": {}}
+
+
+def ui_stores():
+    ts, stores = _ui_cache["stores"]
+    if stores is None or time.time() - ts > 5:
+        stores = refresh()
+        _ui_cache["stores"] = (time.time(), stores)
+    return stores
+
+
+def ui_index_titles(d):
+    """Titres lisibles tirés de MEMORY.md (le champ `name` d'une mémoire n'est qu'un identifiant)."""
+    key = ("idx", d)
+    try:
+        mt = os.path.getmtime(os.path.join(d, "MEMORY.md"))
+    except OSError:
+        return {}
+    hit = _ui_cache["titles"].get(key)
+    if hit and hit[0] == mt:
+        return hit[1]
+    titles = {}
+    for m in re.finditer(r"^\s*[-*]\s*\[([^\]]+)\]\(([^)]+\.md)\)", read_text(os.path.join(d, "MEMORY.md")), re.M):
+        titles[os.path.basename(m.group(2))] = m.group(1).strip()
+    _ui_cache["titles"][key] = (mt, titles)
+    return titles
+
+
+def ui_memory_meta(path):
+    m = parse_memory(path)
+    nice = ui_index_titles(os.path.dirname(path)).get(os.path.basename(path))
+    if nice and not nice.lower().endswith(".md"):
+        m["title"] = nice
+    elif m["title"] == m["stem"]:
+        h1 = re.search(r"^#\s+(.+)$", m["body"], re.M)
+        m["title"] = h1.group(1).strip() if h1 else m["stem"].replace("-", " ").replace("_", " ")
+    head = m["text"][:1500]
+    au = re.search(r"^\s*(?:auteur|author)\s*:\s*(\S+)", head, re.M)
+    dt = re.search(r"^\s*date\s*:\s*(\d{4}-\d\d-\d\d)", head, re.M)
+    try:
+        st = os.stat(path)
+        mtime, size = st.st_mtime, st.st_size
+    except OSError:
+        mtime, size = 0, 0
+    if m["desc"].startswith("<!--"):  # ne pas afficher un commentaire technique comme résumé
+        plain = re.sub(re.escape(BLOCK_BEGIN) + r".*?" + re.escape(BLOCK_END), "", m["body"], flags=re.S)
+        plain = re.sub(r"<!--.*?-->", "", plain, flags=re.S)
+        m["desc"] = next((one_line(l.strip(), 180) for l in plain.splitlines()
+                          if l.strip() and not l.lstrip().startswith(("#", "---", "|"))), "")
+    m["title"] = m["title"].replace("`", "")
+    return {"path": path, "stem": m["stem"], "title": no_dash(m["title"]), "desc": no_dash(m["desc"]),
+            "type": m["type"], "author": au.group(1) if au else "", "date": dt.group(1) if dt else "",
+            "mtime": mtime, "size": size}
+
+
+def ui_overview():
+    stores = ui_stores()
+    ordered = sorted(stores, key=lambda s: (s["kind"] != "projet", s["label"] != "global", s["label"].lower()))
+    out = []
+    for s in ordered:
+        group = "global" if s["label"] == "global" else ("projets" if s["kind"] == "projet" else "agents")
+        out.append({"label": s["label"], "group": group, "dir": s["dir"], "real": s.get("real") or "",
+                    "memories": [ui_memory_meta(f) for f in s["files"]]})
+    return {"hub": HUB, "home": HOME, "stores": out, "total": sum(len(s["files"]) for s in stores),
+            "generated": time.time()}
+
+
+def ui_memory(path):
+    allowed = {real(f): f for st in ui_stores() for f in st["files"]}
+    if real(path) not in allowed:
+        return None
+    meta = ui_memory_meta(path)
+    meta["text"] = read_text(path)
+    return meta
+
+
+def ui_search(q):
+    terms = [norm(t) for t in q.split() if t.strip()]
+    if not terms:
+        return {"q": q, "results": []}
+    results = []
+    for s in ui_stores():
+        for f in s["files"]:
+            m = parse_memory(f)
+            hay = norm(m["text"])
+            head = norm(m["stem"] + " " + m["title"] + " " + m["desc"])
+            if not all(t in hay or t in head for t in terms):
+                continue
+            score = sum(5 for t in terms if t in head) + sum(min(hay.count(t), 8) for t in terms)
+            lines = [l.strip() for l in m["body"].splitlines() if l.strip() and any(t in norm(l) for t in terms)]
+            meta = ui_memory_meta(f)
+            plain = lambda l: re.sub(r"^\s*(?:[-*+]|\d+[.)]|>|#+)\s+", "", l).replace("**", "").replace("`", "")
+            meta.update({"store": s["label"], "score": score, "excerpt": [one_line(plain(l), 220) for l in lines[:2]]})
+            results.append(meta)
+    results.sort(key=lambda r: (-r["score"], -r["mtime"]))
+    return {"q": q, "results": results[:60]}
+
+
+def ui_session_row(sess):
+    key = (sess["agent"], sess["id"], int(sess["last"]))
+    title = _ui_cache["titles"].get(key)
+    if title is None:
+        title = no_dash(one_line(session_title(sess), 110))
+        _ui_cache["titles"][key] = title
+    return {"agent": sess["agent"], "label": AGENT_LABEL.get(sess["agent"], sess["agent"]), "id": sess["id"],
+            "cwd": sess.get("cwd") or "", "last": sess["last"], "title": title}
+
+
+def ui_sessions(days):
+    sessions = collect_sessions(None, days=days, limit=40)
+    return {"days": days, "sessions": [ui_session_row(s) for s in sessions[:80]]}
+
+
+def ui_session(agent, sid):
+    for sess in collect_sessions(None, days=120, limit=400):
+        if sess["agent"] == agent and sess["id"] == sid:
+            break
+    else:
+        return None
+    title, users, assistants = session_events(sess, 6)
+    last = assistants[-1][1] if assistants else ""
+    if len(last) > 6000:
+        last = "[…] " + last[-6000:]
+    native = {"claude": "claude --resume %s", "codex": "codex resume %s", "agy": "agy --conversation %s",
+              "grok": "grok --resume %s", "gemini": "gemini --resume latest  (session %s)"}[agent] % sid
+    row = ui_session_row(sess)
+    row.update({"users": [{"ts": ts, "text": redact(one_line(t, 1500))} for ts, t in users[-6:]],
+                "answer": redact(last), "native": native, "resume": "mem resume --id %s" % sid[:8],
+                "artifacts": agy_artifacts(sess) if agent == "agy" else []})
+    return row
+
+
+def ui_agents():
+    rows = []
+    for agent, path, _, opts in block_targets():
+        version, text = has_block(path)
+        size = len(text.encode("utf-8"))
+        if not os.path.exists(path):
+            state, ok = L("fichier absent", "file missing"), None
+        elif version == VERSION:
+            state, ok = L("en place", "in place"), True
+            if opts.get("max_bytes") and size > opts["max_bytes"]:
+                state, ok = L("en place, mais fichier trop long (%d octets)", "in place, but file too long (%d bytes)") % size, False
+        else:
+            state, ok = (L("ancienne version", "old version") if version else L("manquant", "missing")), False
+        how = L("règle dédiée", "dedicated rule") if opts.get("own") else (L("rappel court", "short reminder") if opts.get("compact") else L("consigne", "instruction"))
+        rows.append({"group": L("Consigne permanente", "Standing instruction"), "agent": agent, "how": how, "state": state, "ok": ok, "path": path})
+    for agent, path, kind, command in hook_targets():
+        if not os.path.isfile(path):
+            state, ok = L("fichier absent", "file missing"), None
+        else:
+            ok = hook_present(path, command)
+            state = L("en place", "in place") if ok else L("non installé", "not installed")
+        rows.append({"group": L("Contexte injecté au démarrage", "Context injected at startup"), "agent": agent, "how": L("hook de démarrage", "startup hook"),
+                     "state": state, "ok": ok, "path": path})
+    for agent, state, path in (("Hermes", hermes_state(), os.path.join(HOME, ".hermes", "config.yaml")),
+                               ("OpenClaw", openclaw_state(), os.path.join(HOME, ".openclaw", "openclaw.json")),
+                               ("Gemini CLI", gemini_state(), GEMINI_SETTINGS)):
+        ok = True if state == "OK" else (None if state in (L("désactivé", "disabled"), "absent") else False)
+        rows.append({"group": L("Outils natifs en lecture seule", "Read-only native tools"), "agent": agent, "how": L("chercher et lire", "search and read"),
+                     "state": L("en place", "in place") if state == "OK" else state, "ok": ok, "path": path})
+    sk = skill_state()
+    rows.append({"group": L("Skill partagé", "Shared skill"), "agent": "Cursor, Kimi", "how": "skill memoire-partagee",
+                 "state": L("en place", "in place") if sk == "OK" else sk, "ok": sk == "OK", "path": SKILL_DIR})
+    activity = []
+    for name, fn in (("Claude Code", claude_sessions), ("Codex", codex_sessions), ("Antigravity", agy_sessions), ("Grok", grok_sessions), ("Gemini CLI", gemini_sessions)):
+        try:
+            found = fn(None, 30, 400)
+            activity.append({"agent": name, "count": len(found), "last": found[0]["last"] if found else 0})
+        except Exception:
+            activity.append({"agent": name, "count": 0, "last": 0})
+    return {"rows": rows, "activity": activity, "healthy": all(r["ok"] is not False for r in rows)}
+
+
+def ui_days(q, default):
+    """Nombre de jours demandé par l'interface, borné ; une valeur illisible donne la valeur par défaut."""
+    try:
+        return max(1, min(int(q.get("days", default)), 120))
+    except (TypeError, ValueError):
+        return default
+
+
+def ui_stats(days):
+    """Chiffres pour les graphes : sessions par jour et par agent, relais entre agents."""
+    now = time.time()
+    start = time.mktime(time.localtime(now - (days - 1) * 86400)[:3] + (0, 0, 0, 0, 0, -1))
+    sessions = [x for x in collect_sessions(None, days=days + 1, limit=5000) if x["last"] >= start]
+    order = ["claude", "codex", "agy", "grok", "gemini"]
+    day_keys, t = [], start
+    while t <= now:
+        day_keys.append(time.strftime("%Y-%m-%d", time.localtime(t + 43200)))
+        t += 86400
+    per_day = {d: {a: 0 for a in order} for d in day_keys}
+    by_folder = {}
+    for x in sessions:
+        d = time.strftime("%Y-%m-%d", time.localtime(x["last"]))
+        if d in per_day and x["agent"] in order:
+            per_day[d][x["agent"]] += 1
+        folder = x.get("cwd") or ""
+        if folder:
+            by_folder.setdefault(folder, []).append(x)
+    pairs, shared = {}, 0
+    for folder, items in by_folder.items():
+        items.sort(key=lambda x: x["last"])
+        if len({x["agent"] for x in items}) > 1:
+            shared += 1
+        for prev, cur in zip(items, items[1:]):
+            if prev["agent"] != cur["agent"]:
+                key = (prev["agent"], cur["agent"])
+                pairs[key] = pairs.get(key, 0) + 1
+    folders = sorted(by_folder.items(), key=lambda kv: -len(kv[1]))[:10]
+    return {
+        "days": days,
+        "agents": [{"key": a, "label": AGENT_LABEL.get(a, a)} for a in order],
+        "per_day": [{"day": d, "counts": per_day[d]} for d in day_keys],
+        "totals": {a: sum(per_day[d][a] for d in day_keys) for a in order},
+        "sessions": len(sessions),
+        "handovers": [{"from": AGENT_LABEL.get(a, a), "to": AGENT_LABEL.get(b, b), "count": n}
+                      for (a, b), n in sorted(pairs.items(), key=lambda kv: -kv[1])],
+        "handover_total": sum(pairs.values()),
+        "shared_folders": shared,
+        "folders": [{"path": f, "count": len(items), "agents": sorted({AGENT_LABEL.get(x["agent"], x["agent"]) for x in items})}
+                    for f, items in folders],
+    }
+
+
+def ui_network(days):
+    """Données des deux graphes en réseau : qui travaille où (agents et dossiers, sur la période),
+    et ce qui renvoie à quoi (liens `[[nom]]` entre mémoires)."""
+    now = time.time()
+    start = time.mktime(time.localtime(now - (days - 1) * 86400)[:3] + (0, 0, 0, 0, 0, -1))
+    order = ["claude", "codex", "agy", "grok", "gemini"]
+    stores = ui_stores()
+    by_real = {real(st["real"]): st for st in stores if st.get("real")}
+    by_folder = {}
+    for x in collect_sessions(None, days=days + 1, limit=5000):
+        if x["last"] >= start and x.get("cwd") and x["agent"] in order:
+            by_folder.setdefault(x["cwd"], {}).setdefault(x["agent"], 0)
+            by_folder[x["cwd"]][x["agent"]] += 1
+    ranked = sorted(by_folder.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+    folders = []
+    for path, counts in ranked[:28]:
+        st = by_real.get(real(path))
+        folders.append({"path": path, "by": counts, "sessions": sum(counts.values()),
+                        "store": st["label"] if st else "", "memories": len(st["files"]) if st else 0})
+    totals = {a: sum(c.get(a, 0) for _, c in ranked) for a in order}
+
+    nodes, by_stem, in_store = [], {}, {}
+    for st in stores:
+        for f in st["files"]:
+            m = ui_memory_meta(f)
+            key = norm(m["stem"])
+            nodes.append({"id": f, "stem": m["stem"], "title": m["title"], "desc": one_line(m.get("desc") or "", 160),
+                          "type": m.get("type") or "", "store": st["label"]})
+            by_stem.setdefault(key, []).append(f)
+            in_store[(st["label"], key)] = f
+    links, seen, unresolved = [], set(), []
+    for st in stores:
+        for f in st["files"]:
+            for name in set(re.findall(r"\[\[([^\]|#\n]{1,120})", read_text(f))):
+                key = norm(name.strip()[:-3] if name.strip().endswith(".md") else name.strip())
+                target = in_store.get((st["label"], key))
+                if not target and len(by_stem.get(key, [])) == 1:
+                    target = by_stem[key][0]
+                if not target:
+                    unresolved.append({"store": st["label"], "from": f, "name": name.strip()})
+                    continue
+                pair = tuple(sorted((f, target)))
+                if target != f and pair not in seen:
+                    seen.add(pair)
+                    links.append({"s": f, "t": target})
+    return {
+        "days": days,
+        "agents": [{"key": a, "label": AGENT_LABEL.get(a, a), "sessions": totals[a]} for a in order],
+        "folders": folders, "folders_total": len(ranked),
+        "memories": {"nodes": nodes, "links": links, "unresolved": unresolved,
+                     "stores": [{"label": st["label"], "count": len(st["files"])} for st in stores]},
+    }
+
+
+def ui_handoffs():
+    notes = []
+    for f in sorted(glob.glob(os.path.join(HANDOFF_DIR, "*.md"))):
+        text = read_text(f)
+        first = re.search(r"^# (.+)$", text, re.M)
+        where = first.group(1).strip() if first else os.path.basename(f)[:-3]
+        where = re.sub(r"^(?:Notes de relais|Handoff notes)\s*:\s*", "", where)
+        for m in re.finditer(r"^## (\d{4}-\d\d-\d\d \d\d:\d\d) \(([^)]*)\)\n(.*?)(?=^## \d{4}-\d\d-\d\d|\Z)", text, re.S | re.M):
+            try:
+                ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M"))
+            except ValueError:
+                ts = 0
+            notes.append({"where": where, "ts": ts, "agent": AGENT_LABEL.get(m.group(2), m.group(2)),
+                          "text": m.group(3).strip()})
+    notes.sort(key=lambda n: -n["ts"])
+    return {"notes": notes[:100]}
+
+
+def ui_build():
+    try:
+        return "%d" % os.path.getmtime(os.path.realpath(__file__))
+    except OSError:
+        return "0"
+
+
+def ui_serve(port):
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    build = ui_build()
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "mem-ui"
+
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, ctype="application/json; charset=utf-8"):
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                             "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if host not in ("127.0.0.1", "localhost"):  # pas de lecture par un autre site (rebinding DNS)
+                return self.send(403, json.dumps({"error": L("hôte refusé", "host refused")}))
+            u = urllib.parse.urlsplit(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            try:
+                if u.path in UI_STATIC:
+                    name, ctype = UI_STATIC[u.path]
+                    with open(os.path.join(UI_DIR, name), "rb") as fh:
+                        body = fh.read()
+                    if name == "index.html" and LANG != "fr":
+                        body = body.replace(b'<html lang="fr">', ('<html lang="%s">' % LANG).encode())
+                    return self.send(200, body, ctype)
+                if u.path == "/api/ping":
+                    return self.send(200, json.dumps({"app": "memoire-partagee", "build": build, "pid": os.getpid()}))
+                with lock:
+                    if u.path == "/api/overview":
+                        data = ui_overview()
+                    elif u.path == "/api/memory":
+                        data = ui_memory(q.get("path", ""))
+                    elif u.path == "/api/search":
+                        data = ui_search(q.get("q", ""))
+                    elif u.path == "/api/sessions":
+                        data = ui_sessions(ui_days(q, 14))
+                    elif u.path == "/api/session":
+                        data = ui_session(q.get("agent", ""), q.get("id", ""))
+                    elif u.path == "/api/stats":
+                        data = ui_stats(ui_days(q, 30))
+                    elif u.path == "/api/network":
+                        data = ui_network(ui_days(q, 30))
+                    elif u.path == "/api/agents":
+                        data = ui_agents()
+                    elif u.path == "/api/handoffs":
+                        data = ui_handoffs()
+                    else:
+                        data = None
+                if data is None:
+                    return self.send(404, json.dumps({"error": L("introuvable", "not found")}))
+                return self.send(200, json.dumps(data, ensure_ascii=False))
+            except Exception as e:
+                return self.send(500, json.dumps({"error": str(e)}, ensure_ascii=False))
+
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        print(L("Port %d indisponible (%s). Essayer : mem ui --port <autre>", "Port %d unavailable (%s). Try: mem ui --port <other>") % (port, e), file=sys.stderr)
+        return 1
+    httpd.daemon_threads = True
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    atomic_write(UI_PID, "%d %d\n" % (os.getpid(), port))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            os.remove(UI_PID)
+        except OSError:
+            pass
+    return 0
+
+
+def ui_spawn(port):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    log = open(os.path.join(CACHE_DIR, "ui.log"), "ab")
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "ui", "--serve", "--port", str(port)],
+                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=HOME)
+
+
+def ui_autostart():
+    """Garde l'interface disponible : appelée par les hooks de démarrage, sans attendre ni rien afficher.
+    Désactivable avec MEM_NO_UI=1 ou le fichier `.cache/ui.off` (posé par `mem ui --stop`)."""
+    if os.environ.get("MEM_NO_UI") or os.path.exists(os.path.join(CACHE_DIR, "ui.off")):
+        return
+    parts = read_text(UI_PID).split()
+    if parts:
+        try:
+            os.kill(int(parts[0]), 0)
+            return  # déjà en marche
+        except (OSError, ValueError):
+            pass
+    ui_spawn(UI_PORT)
+
+
+def ui_ping(port):
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/ping" % port, timeout=1.5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            return d if d.get("app") == "memoire-partagee" else {"app": "autre"}
+    except Exception:
+        return None
+
+
+def ui_stop(port):
+    d = ui_ping(port)
+    if d and d.get("pid"):
+        try:
+            os.kill(int(d["pid"]), 15)
+        except OSError:
+            pass
+        for _ in range(30):
+            if not ui_ping(port):
+                return True
+            time.sleep(0.1)
+    return False
+
+
+def cmd_ui(args):
+    port = args.port
+    url = "http://127.0.0.1:%d/" % port
+    if args.serve:
+        return ui_serve(port)
+    off = os.path.join(CACHE_DIR, "ui.off")
+    if args.stop:
+        stopped = ui_stop(port)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        atomic_write(off, L("arrêtée par `mem ui --stop` ; `mem ui` la relance\n", "stopped by `mem ui --stop`; `mem ui` starts it again\n"))
+        print(L("Interface arrêtée ; elle ne se relancera pas seule. Pour la rouvrir : mem ui", "Interface stopped; it will not restart by itself. To open it again: mem ui")
+              if stopped else L("Aucune interface en marche sur le port %d.", "No interface running on port %d.") % port)
+        return 0
+    if os.path.exists(off):
+        os.remove(off)
+    d = ui_ping(port)
+    if d and d.get("app") != "memoire-partagee":
+        print(L("Le port %d est occupé par autre chose. Essayer : mem ui --port <autre>", "Port %d is used by something else. Try: mem ui --port <other>") % port)
+        return 1
+    if d and d.get("build") != ui_build():  # `mem` a changé depuis le lancement : on relance
+        ui_stop(port)
+        d = None
+    if not d:
+        ui_spawn(port)
+        for _ in range(50):
+            if ui_ping(port):
+                break
+            time.sleep(0.1)
+        else:
+            print(L("L'interface n'a pas démarré. Journal : %s", "The interface did not start. Log: %s") % os.path.join(CACHE_DIR, "ui.log"))
+            return 1
+    print(L("Interface du hub : %s", "Hub interface: %s") % url)
+    print(L("(lecture seule, visible seulement depuis cette machine ; arrêt : mem ui --stop)", "(read-only, visible only from this machine; stop: mem ui --stop)"))
+    if not args.no_open:
+        if sys.platform == "darwin":
+            subprocess.run(["open", url], check=False)
+        else:
+            import webbrowser
+            webbrowser.open(url)
+    return 0
+
+
+# ───────────────────────── entrée ─────────────────────────
+
+def help_text():
+    if LANG == "fr":
+        return """mem : une seule mémoire pour tous les agents de code d'une machine (Claude Code, Codex,
+Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien répéter.
+
+  mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
+  mem resume              reprendre le travail qu'un autre agent a laissé ici (un fil à la fois)
+  mem search <mots>       chercher dans toutes les mémoires de tous les projets
+  mem show <nom>          lire une mémoire
+  mem add "<titre>" ...   mémoriser un fait durable
+  mem handoff "<texte>"   laisser une note de relais avant de changer d'agent
+  mem sessions            sessions récentes, tous agents, tous projets
+  mem ui                  ouvrir le hub dans le navigateur (local, lecture seule)
+  mem install | doctor | uninstall | list | path | index
+
+Les mémoires restent là où chaque agent les écrit ; le hub (~/.agents/memory) les relie et les indexe.
+Python 3.9+, bibliothèque standard seulement. Langue : MEM_LANG=fr|en ou `mem install --lang`."""
+    return """mem: one shared memory for every coding agent on a machine (Claude Code, Codex,
+Antigravity, Gemini CLI, Grok...), so work moves from one agent to another without repeating anything.
+
+  mem                     context of the current folder (memories + latest work by any agent)
+  mem resume              pick up the work another agent left here (one thread at a time)
+  mem search <words>      search every memory of every project
+  mem show <name>         read a memory
+  mem add "<title>" ...   save a durable fact
+  mem handoff "<text>"    leave a handoff note before switching agents
+  mem sessions            recent sessions, all agents, all projects
+  mem ui                  open the hub in the browser (local, read-only)
+  mem install | doctor | uninstall | list | path | index
+
+Memories stay where each agent writes them; the hub (~/.agents/memory) only links and indexes them.
+Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --lang`."""
+
+
+COMMANDS = ("context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
+            "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "help")
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(help_text())
+        print(L("\nDétail d'une commande : mem <commande> --help. Guide : %s", "\nDetails of a command: mem <command> --help. Guide: %s") % guide_path())
+        return 0
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv = ["search"] + argv  # `mem dns serveur` cherche directement
+    if not argv or argv[0].startswith("-"):
+        argv = ["context"] + argv
+
+    ap = argparse.ArgumentParser(prog="mem", add_help=True)
+    sub = ap.add_subparsers(dest="cmd")
+
+    def common(p):
+        p.add_argument("--cwd", help=L("agir comme si on était dans ce dossier", "act as if in this folder"))
+        return p
+
+    common(sub.add_parser("context", help=L("contexte du dossier courant", "context of the current folder")))
+
+    p = common(sub.add_parser("resume", help=L("reprendre le travail d'un autre agent", "pick up another agent's work")))
+    p.add_argument("terms", nargs="*", help=L("mots du sujet : reprend le fil le plus récent qui les contient tous", "topic words: resumes the most recent thread containing all of them"))
+    p.add_argument("--agent", help=L("claude, codex, agy, grok ou gemini", "claude, codex, agy, grok or gemini"))
+    p.add_argument("--id", help=L("début de l'identifiant de session", "start of the session id"))
+    p.add_argument("--full", action="store_true", help=L("plus de détail", "more detail"))
+    p.add_argument("--all", action="store_true", help=L("toute la machine, pas seulement ce projet", "the whole machine, not only this project"))
+    p.add_argument("--days", type=int, default=30)
+
+    p = common(sub.add_parser("search", help=L("chercher dans toutes les mémoires", "search every memory")))
+    p.add_argument("terms", nargs="+")
+    p.add_argument("--here", action="store_true", help=L("seulement le projet courant et ses parents", "only the current project and its parents"))
+    p.add_argument("-n", type=int, default=10)
+    p.add_argument("--context", type=int, default=3, help=L("lignes d'extrait par résultat", "excerpt lines per result"))
+
+    p = common(sub.add_parser("show", help=L("lire une mémoire", "read a memory")))
+    p.add_argument("name")
+
+    p = common(sub.add_parser("add", help=L("enregistrer une mémoire", "save a memory")))
+    p.add_argument("title")
+    p.add_argument("--desc", help=L("résumé en une ligne (obligatoire)", "one-line summary (required)"))
+    p.add_argument("--body", help=L("détail (sinon lu sur l'entrée standard)", "details (otherwise read from standard input)"))
+    p.add_argument("--type", default="project", choices=["project", "feedback", "user", "reference"])
+    p.add_argument("--name", help=L("nom de fichier (sans .md)", "file name (without .md)"))
+    p.add_argument("--global", dest="glob", action="store_true", help=L("valable pour tous les projets", "valid for every project"))
+    p.add_argument("--update", action="store_true", help=L("remplacer une mémoire existante", "replace an existing memory"))
+    p.add_argument("--force", action="store_true")
+
+    p = common(sub.add_parser("handoff", help=L("note de relais avant de quitter (sans texte : les lire)", "handoff note before leaving (without text: read them)")))
+    p.add_argument("text", nargs="*")
+
+    p = sub.add_parser("sessions", help=L("sessions récentes, tous agents", "recent sessions, all agents"))
+    p.add_argument("-n", type=int, default=15)
+    p.add_argument("--days", type=int, default=14)
+
+    p = common(sub.add_parser("list", help=L("dossiers mémoire", "memory folders")))
+    p.add_argument("--here", action="store_true")
+    p.add_argument("-v", "--verbose", action="store_true")
+
+    p = common(sub.add_parser("path", help=L("dossier mémoire du projet courant", "memory folder of the current project")))
+    p.add_argument("--global", dest="glob", action="store_true")
+    p.add_argument("--create", action="store_true")
+
+    sub.add_parser("index", help=L("régénérer l'index", "rebuild the index"))
+
+    p = sub.add_parser("install", help=L("brancher tous les agents (idempotent)", "connect every agent (idempotent)"))
+    p.add_argument("--lang", choices=["fr", "en"], help=L("langue des messages et des consignes", "language of messages and instructions"))
+    p.add_argument("--name", help=L("prénom de la personne servie par les agents (sinon : « l'utilisateur »)", "first name of the person the agents work for (otherwise: \"the user\")"))
+    p.add_argument("--no-hooks", action="store_true")
+    p.add_argument("--hooks", help=L("liste limitée : claude,agy", "limited list: claude,agy"))
+
+    p = sub.add_parser("uninstall", help=L("retirer tout ce que `mem install` a ajouté chez les agents (les mémoires restent)",
+                                           "remove everything `mem install` added to the agents (memories stay)"))
+    p.add_argument("--yes", action="store_true", help=L("appliquer (sans cette option : seulement montrer)", "apply (without it: only show)"))
+
+    sub.add_parser("doctor", help=L("vérifier que tout est branché", "check that everything is connected"))
+
+    p = sub.add_parser("mcp", help=L("serveur MCP en lecture seule (pour les agents sans terminal)", "read-only MCP server (for agents without a terminal)"))
+    p.add_argument("--reprise", nargs="?", const="agent", metavar="AGENT",
+                   help=L("ajoute l'outil de reprise du dossier courant (agents de code locaux seulement) ; "
+                        "AGENT nomme l'appelant, pour que sa propre session soit écartée", "adds the resume tool for the current folder (local coding agents only); AGENT names the caller, so its own session is left out"))
+
+    p = sub.add_parser("ui", help=L("ouvrir le hub dans le navigateur (interface locale, lecture seule)", "open the hub in the browser (local interface, read-only)"))
+    p.add_argument("--port", type=int, default=UI_PORT)
+    p.add_argument("--no-open", action="store_true", help=L("ne pas ouvrir le navigateur", "do not open the browser"))
+    p.add_argument("--stop", action="store_true", help=L("arrêter l'interface", "stop the interface"))
+    p.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+
+    p = sub.add_parser("hook", help=L("sortie pour un hook de démarrage", "output for a startup hook"))
+    p.add_argument("agent", choices=["claude", "codex", "gemini", "agy", "grok"])
+    p.add_argument("--text", action="store_true")
+
+    args = ap.parse_args(argv)
+    fn = {
+        "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
+        "add": cmd_add, "handoff": cmd_handoff, "sessions": cmd_sessions, "list": cmd_list,
+        "path": cmd_path, "index": cmd_index, "install": cmd_install, "uninstall": cmd_uninstall, "doctor": cmd_doctor,
+        "hook": cmd_hook, "mcp": cmd_mcp, "ui": cmd_ui,
+    }[args.cmd]
+    return fn(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-en="Shared memory">Mémoire partagée</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <div>
+      <strong data-en="Shared memory">Mémoire partagée</strong>
+      <span class="sub" id="counts" data-en="loading">chargement</span>
+    </div>
+  </div>
+  <nav class="tabs" aria-label="Vues" data-en-aria-label="Views">
+    <a href="#apercu" data-view="apercu" data-en="Overview">Aperçu</a>
+    <a href="#reseau" data-view="reseau" data-en="Network">Réseau</a>
+    <a href="#memoires" data-view="memoires" data-en="Memories">Mémoires</a>
+    <a href="#activite" data-view="activite" data-en="Activity">Activité</a>
+    <a href="#agents" data-view="agents">Agents</a>
+    <a href="#relais" data-view="relais" data-en="Handoffs">Relais</a>
+  </nav>
+  <div class="tools">
+    <label class="search">
+      <span class="visually-hidden" data-en="Search all memories">Chercher dans toutes les mémoires</span>
+      <input id="q" type="search" placeholder="Chercher dans toutes les mémoires" data-en-placeholder="Search all memories" autocomplete="off" spellcheck="false">
+      <kbd>/</kbd>
+    </label>
+    <a class="pill" id="health" href="#agents" title="État du branchement des agents" data-en-title="Agents' connection status" data-en="checking">vérification</a>
+    <button class="ghost" id="refresh" type="button" title="Relire le hub" data-en-title="Reload the hub" data-en="Refresh">Actualiser</button>
+  </div>
+</header>
+
+<main>
+  <section id="view-reseau" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Hub network">Réseau du hub</h1>
+        <p class="lede" data-en="What connects to what: the folders where agents meet, and the memories that link to one another.">Ce qui est relié à quoi : les dossiers où les agents se croisent, et les mémoires qui renvoient les unes aux autres.</p>
+      </div>
+    </div>
+    <div class="sectionhead first">
+      <h2 data-en="Agents and folders">Agents et dossiers</h2>
+      <div class="filters" id="net-filters" role="group" aria-label="Période" data-en-aria-label="Period"></div>
+    </div>
+    <div class="card chart" id="ch-net-agents"></div>
+    <div class="sectionhead">
+      <h2 data-en="Linked memories">Mémoires reliées</h2>
+      <label class="pick"><span data-en="Folder">Dossier</span> <select id="net-store"></select></label>
+    </div>
+    <div class="stats" id="net-tiles"></div>
+    <div class="card chart" id="ch-net-mem"></div>
+    <div id="net-broken"></div>
+  </section>
+
+  <section id="view-apercu" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Hub overview">Aperçu du hub</h1>
+        <p class="lede" data-en="What the shared memory holds, and how the agents hand work over through it.">Ce que contient la mémoire commune, et comment les agents se relaient dessus.</p>
+      </div>
+    </div>
+    <div class="stats" id="ov-tiles-mem"></div>
+    <div class="charts two">
+      <div class="card chart" id="ch-stores"></div>
+      <div class="card chart" id="ch-types"></div>
+    </div>
+    <div class="card chart" id="ch-weeks"></div>
+    <div class="sectionhead">
+      <h2 data-en="Agent activity">Activité des agents</h2>
+      <div class="filters" id="ov-filters" role="group" aria-label="Période" data-en-aria-label="Period"></div>
+    </div>
+    <div class="stats" id="ov-tiles-act"></div>
+    <div class="card chart" id="ch-days"></div>
+    <div class="charts two">
+      <div class="card chart" id="ch-handovers"></div>
+      <div class="card chart" id="ch-folders"></div>
+    </div>
+  </section>
+
+  <section id="view-memoires" class="view memoires" hidden>
+    <aside class="stores" id="stores" aria-label="Dossiers mémoire" data-en-aria-label="Memory folders"></aside>
+    <div class="list" id="list" aria-label="Mémoires" data-en-aria-label="Memories"></div>
+    <article class="reader" id="reader" aria-live="polite"></article>
+  </section>
+
+  <section id="view-activite" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Agent activity">Activité des agents</h1>
+        <p class="lede"><span data-en="The latest sessions of each agent, all on one timeline. This is what">Les dernières sessions de chaque agent, toutes sur la même ligne de temps. C'est ce que lit</span> <code>mem resume</code> <span data-en="reads to pick up work without asking anything again.">pour reprendre un travail sans rien redemander.</span></p>
+      </div>
+      <div class="filters" id="act-filters"></div>
+    </div>
+    <div id="sessions" class="sessions"></div>
+  </section>
+
+  <section id="view-agents" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Agent connections">Branchement des agents</h1>
+        <p class="lede" data-en="How each agent reaches the memory, and whether that is in place right now.">Par quel moyen chaque agent accède à la mémoire, et si ce moyen est en place en ce moment.</p>
+      </div>
+    </div>
+    <div id="agents"></div>
+  </section>
+
+  <section id="view-relais" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Handoff notes">Notes de relais</h1>
+        <p class="lede" data-en="What an agent left for the next one before leaving unfinished work.">Ce qu'un agent a laissé pour le suivant avant de quitter un travail inachevé.</p>
+      </div>
+    </div>
+    <div id="relais"></div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<script src="/charts.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
