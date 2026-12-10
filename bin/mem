@@ -73,7 +73,9 @@ def user_of():
     return (USER_NAME + "'s") if USER_NAME else "the user's"
 
 
-COLON = " : " if LANG == "fr" else ": "   # typographie : espace avant les deux-points en français seulement
+COLON = " : " if LANG == "fr" else ": "
+QT = "« %s »" if LANG == "fr" else "\u201c%s\u201d"
+Q = QT + "%s"   # citation d'un titre, suivie d'une marque éventuelle   # typographie : espace avant les deux-points en français seulement
 
 
 def cap(s):
@@ -307,9 +309,9 @@ def ago(ts):
         return L("aujourd'hui %s", "today %s") % time.strftime("%H:%M", lt)
     if delta < 2 * 86400:
         return L("hier %s", "yesterday %s") % time.strftime("%H:%M", lt) if (time.localtime().tm_yday - lt.tm_yday) % 365 == 1 \
-            else "il y a %d h" % (delta // 3600)
+            else L("il y a %d h", "%d h ago") % (delta // 3600)
     if delta < 7 * 86400:
-        return "il y a %d j" % (delta // 86400)
+        return L("il y a %d j", "%d days ago") % (delta // 86400)
     return time.strftime("%Y-%m-%d", lt)
 
 
@@ -1268,7 +1270,7 @@ def cmd_context(args):
         me = current_session_id()
         for s in sessions[:5]:
             mark = L(" (session en cours)", " (current session)") if me and s["id"] == me else ""
-            out.append("- %s, %s : « %s »%s" % (ago(s["last"]), AGENT_LABEL[s["agent"]], one_line(session_title(s), 80), mark))
+            out.append(("- %s, %s" + COLON + Q) % (ago(s["last"]), AGENT_LABEL[s["agent"]], one_line(session_title(s), 80), mark))
         out += ["", L("Pour reprendre là où un autre agent s'est arrêté : `mem resume`", "To pick up where another agent stopped: `mem resume`"), ""]
     out += [L("## Commandes", "## Commands"),
             L("`mem show <nom>` lire une mémoire · `mem search <mots>` chercher partout · "
@@ -1470,7 +1472,7 @@ def cmd_handoff(args):
 def print_digest(sess, full=False, brief=False):
     n_users = 8 if full else (2 if brief else 3)
     title, users, assistants = session_events(sess, n_users)
-    print("### %s, %s : « %s »" % (AGENT_LABEL[sess["agent"]], ago(sess["last"]), one_line(title or session_title(sess), 100)))
+    print(("### %s, %s" + COLON + QT) % (AGENT_LABEL[sess["agent"]], ago(sess["last"]), one_line(title or session_title(sess), 100)))
     print(L("Dossier : `%s`", "Folder: `%s`") % sess["cwd"])
     if users:
         print(L("\nDernières demandes de l'utilisateur (la plus récente en dernier) :", "\nLatest requests from the user (most recent last):"))
@@ -1514,7 +1516,7 @@ def session_matches(sess, words):
 
 def thread_line(s, cwd=None, show_cwd=False):
     where = "  `%s`" % s["cwd"] if show_cwd or (cwd and real(s["cwd"]) != real(cwd)) else ""
-    return "- %s · %s · « %s » · id %s%s" % (ago(s["last"]), AGENT_LABEL[s["agent"]],
+    return ("- %s · %s · " + QT + " · id %s%s") % (ago(s["last"]), AGENT_LABEL[s["agent"]],
                                              one_line(session_title(s), 70), s["id"][:8], where)
 
 
@@ -1599,7 +1601,7 @@ def cmd_sessions(args):
     me = current_session_id()
     for s in sessions[: args.n]:
         mark = L(" (session en cours)", " (current session)") if me and s["id"] == me else ""
-        print("%-18s %-12s %s  « %s »  id %s%s" % (ago(s["last"]), AGENT_LABEL[s["agent"]], s["cwd"],
+        print(("%-18s %-12s %s  " + QT + "  id %s%s") % (ago(s["last"]), AGENT_LABEL[s["agent"]], s["cwd"],
                                                   one_line(session_title(s), 60), s["id"][:8], mark))
     return 0
 
@@ -1657,7 +1659,7 @@ def hook_context(agent, cwd, session_id):
                      % (AGENT_LABEL[s["agent"]], ago(s["last"]), one_line(session_title(s), 80), s["id"][:8], last))
         if len(sessions) > 1:
             lines.append(L("Autres fils récents ici, sur d'autres tâches peut-être (non chargés) : %s.", "Other recent threads here, maybe on other tasks (not loaded): %s.")
-                         % " ; ".join("« %s » (%s, %s, id %s)" % (one_line(session_title(o), 60), AGENT_LABEL[o["agent"]],
+                         % " ; ".join((QT + " (%s, %s, id %s)") % (one_line(session_title(o), 60), AGENT_LABEL[o["agent"]],
                                                                  ago(o["last"]), o["id"][:8]) for o in sessions[1:4]))
         how = L("outil `memoire_reprise`, ou `%s resume`", "tool `memoire_reprise`, or `%s resume`") % MEM_BIN if agent == "gemini" else "`%s resume`" % MEM_BIN
         lines.append(L("À ne reprendre que si l'utilisateur le demande ou si sa demande s'y rapporte, et un seul fil à la fois : "

@@ -1,8 +1,31 @@
+<div align="center">
+
+<img src="docs/img/logo.svg" width="88" alt="">
+
 # mem
 
 **Une seule mémoire pour tous les agents de code d'une machine.**
 
-[English](README.md)
+Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw : passer de l'un à l'autre sans rien réexpliquer.
+
+<a href="README.md">English</a> | <b>Français</b>
+
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1d5c58" alt="MIT license"></a>
+<img src="https://img.shields.io/badge/python-3.9%2B-1d5c58" alt="Python 3.9+">
+<img src="https://img.shields.io/badge/dependencies-none-1d5c58" alt="aucune dépendance">
+<img src="https://img.shields.io/badge/platform-macOS-555" alt="macOS">
+<img src="https://img.shields.io/badge/langues-fran%C3%A7ais%20%7C%20anglais-555" alt="français et anglais">
+
+<br><br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/network-memories-fr-dark.png">
+  <img src="docs/img/network-memories-fr-light.png" alt="Réseau des mémoires qui se renvoient les unes aux autres" width="760">
+</picture>
+
+<sub>La vue Réseau du hub : les mémoires et les renvois <code>[[nom]]</code> qui les relient.</sub>
+
+</div>
 
 J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw. Chacun garde sa propre mémoire et son propre historique ; passer de l'un à l'autre voulait dire tout réexpliquer. `mem` règle ça. Tous les agents lisent et écrivent la même mémoire en Markdown, et n'importe lequel reprend là où un autre s'est arrêté, dans le même dossier, sans me redemander le contexte.
 
@@ -12,6 +35,57 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Un hub local pour tout voir.** `mem ui` ouvre une page en lecture seule sur `127.0.0.1` : les mémoires, l'activité des agents sur une même ligne de temps, un réseau de qui travaille où et des mémoires qui se renvoient les unes aux autres, l'état des branchements, les notes de relais.
 - **Rien ne sort de la machine.** Aucun appel réseau, aucune dépendance : un seul fichier Python (3.9 ou plus, bibliothèque standard) et quelques fichiers statiques pour la page.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
+
+## Le hub en images
+
+Toutes les captures viennent d'un hub fictif construit par [`docs/demo/make_demo_home.py`](docs/demo/make_demo_home.py).
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-fr-dark.png">
+  <img src="docs/img/overview-fr-light.png" alt="Aperçu : ce que contient la mémoire et comment les agents se relaient">
+</picture>
+
+<sub>Aperçu : ce que contient la mémoire et comment les agents se relaient</sub>
+
+</td>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/activity-fr-dark.png">
+  <img src="docs/img/activity-fr-light.png" alt="Activité : les sessions de tous les agents sur une même ligne de temps">
+</picture>
+
+<sub>Activité : les sessions de tous les agents sur une même ligne de temps</sub>
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/memories-fr-dark.png">
+  <img src="docs/img/memories-fr-light.png" alt="Mémoires : lecture, renvois cliquables, chemin du fichier">
+</picture>
+
+<sub>Mémoires : lecture, renvois cliquables, chemin du fichier</sub>
+
+</td>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/network-agents-fr-dark.png">
+  <img src="docs/img/network-agents-fr-light.png" alt="Réseau : qui travaille où, et les dossiers partagés par plusieurs agents">
+</picture>
+
+<sub>Réseau : qui travaille où, et les dossiers partagés par plusieurs agents</sub>
+
+</td>
+</tr>
+</table>
 
 ## Installer
 
@@ -43,6 +117,32 @@ mem sessions            sessions récentes, tous agents, tous projets
 mem ui                  ouvrir le hub dans le navigateur
 mem doctor              vérifier chaque branchement
 mem uninstall           montrer ce que l'installation a ajouté ; --yes le retire
+```
+
+Ce que voit un autre agent quand il reprend le travail dans un dossier (`mem resume`, sur le hub de démonstration) :
+
+```
+# Reprise : ~/code/acme-api
+
+## Note de relais laissée il y a 12 min par Claude Code
+
+Limite de débit fusionnée. Ensuite : test de charge en préproduction à 200 req/min. Point bloquant : la base de préproduction est petite.
+
+## Fil repris : le plus récent de ce dossier
+
+### Claude Code, aujourd'hui 11:01 : « Ajoute une limite de débit à l'API publique »
+
+Dernières demandes de l'utilisateur (la plus récente en dernier) :
+- Ajoute une limite de débit à l'API publique
+- Mets 100 par minute et par clé
+
+Dernière réponse de l'agent :
+
+> La limite est en place dans le middleware, avec des tests. Ensuite : un test de charge en préproduction.
+
+## Autres fils dans ce dossier (non chargés : titres seulement)
+
+- hier 17:01 · Codex · « Relis le module d'authentification avant la sortie » · id 96a94cb2
 ```
 
 En pratique, ce sont les agents qui lancent ces commandes : le bloc de consignes leur dit de consulter la mémoire avant de supposer quoi que ce soit, de lancer `mem resume` quand on dit « continue » ou qu'on arrive d'un autre agent, et de noter les faits durables avec `mem add`. `mem add` refuse un texte qui ressemble à un secret (clé, jeton) : la mémoire dit où trouver un secret, jamais le secret lui-même.

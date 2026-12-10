@@ -194,8 +194,8 @@ function memoryItem(m, withStore) {
     (m.excerpt || []).map(x => h("span", { class: "x", text: x })),
     h("span", { class: "meta" },
       withStore ? h("span", { class: "chip", text: m.store }) : null,
-      m.type ? h("span", { class: "chip", text: m.type }) : null,
-      m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: m.author }) : null,
+      m.type ? h("span", { class: "chip", text: typeName(m.type) }) : null,
+      m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: agentName(m.author) }) : null,
       h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })));
 }
 
@@ -244,8 +244,8 @@ async function openMemory(path) {
       m.desc && m.desc !== m.title ? h("p", { class: "desc", text: m.desc }) : null,
       h("div", { class: "meta" },
         store ? h("span", { class: "chip", text: store.label }) : null,
-        m.type ? h("span", { class: "chip", text: m.type }) : null,
-        m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: t("notée par ", "noted by ") + m.author }) : null,
+        m.type ? h("span", { class: "chip", text: typeName(m.type) }) : null,
+        m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: t("notée par ", "noted by ") + agentName(m.author) }) : null,
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
       h("div", { class: "pathrow" }, h("code", { text: tilde(m.path) }), copyButton(m.path, t("Chemin", "Path"))),
       markdown(stripFrontmatter(m.text)));
@@ -385,6 +385,8 @@ async function loadRelais() {
 // ───────── vue Aperçu : chiffres et graphes ─────────
 
 const TYPE_LABEL = { project: t("Projet", "Project"), feedback: t("Consigne de travail", "Working instruction"), reference: t("Référence", "Reference"), user: t("Profil", "Profile"), "": t("Sans type", "No type") };
+function typeName(k) { return TYPE_LABEL[k] ? TYPE_LABEL[k].toLowerCase() : k; }
+function agentName(k) { const a = AGENTS.find(([key]) => key === String(k).toLowerCase()); return a ? a[1] : k; }
 const SERIES = { claude: "s1", codex: "s2", agy: "s3", grok: "s4", gemini: "s5" };   // la couleur suit l'agent, jamais son rang
 const DAY = 86400;
 

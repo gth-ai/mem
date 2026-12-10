@@ -1,8 +1,31 @@
+<div align="center">
+
+<img src="docs/img/logo.svg" width="88" alt="">
+
 # mem
 
 **One shared memory for every coding agent on your machine.**
 
-[Français](README.fr.md)
+Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw: switch agents without explaining anything twice.
+
+<b>English</b> | <a href="README.fr.md">Français</a>
+
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1d5c58" alt="MIT license"></a>
+<img src="https://img.shields.io/badge/python-3.9%2B-1d5c58" alt="Python 3.9+">
+<img src="https://img.shields.io/badge/dependencies-none-1d5c58" alt="no dependencies">
+<img src="https://img.shields.io/badge/platform-macOS-555" alt="macOS">
+<img src="https://img.shields.io/badge/languages-English%20%7C%20French-555" alt="English and French">
+
+<br><br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/network-memories-en-dark.png">
+  <img src="docs/img/network-memories-en-light.png" alt="Network of memories linking to each other" width="760">
+</picture>
+
+<sub>The hub's Network view: memories and the <code>[[name]]</code> links between them.</sub>
+
+</div>
 
 I use several coding agents on the same machine: Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw. Each one keeps its own memory and its own history, so switching from one to another meant explaining everything again. `mem` fixes that. Every agent reads and writes the same Markdown memory, and any agent can pick up where another one stopped, in the same folder, without asking me for the context.
 
@@ -12,6 +35,57 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **A local hub to look at it.** `mem ui` opens a read-only page on `127.0.0.1`: memories, agent activity on one timeline, a network view of which agent works where and which memories link to each other, connection status, handoff notes.
 - **Nothing leaves the machine.** No network calls, no dependencies: one Python file (3.9+, standard library) and a few static files for the page.
 - **French or English**, for the messages, the instructions written to the agents and the page.
+
+## A look at the hub
+
+All screenshots come from a fictional hub built by [`docs/demo/make_demo_home.py`](docs/demo/make_demo_home.py).
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/overview-en-dark.png">
+  <img src="docs/img/overview-en-light.png" alt="Overview: what the memory holds and how agents hand work over">
+</picture>
+
+<sub>Overview: what the memory holds and how agents hand work over</sub>
+
+</td>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/activity-en-dark.png">
+  <img src="docs/img/activity-en-light.png" alt="Activity: every agent's sessions on one timeline">
+</picture>
+
+<sub>Activity: every agent's sessions on one timeline</sub>
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/memories-en-dark.png">
+  <img src="docs/img/memories-en-light.png" alt="Memories: reading, clickable links, file path">
+</picture>
+
+<sub>Memories: reading, clickable links, file path</sub>
+
+</td>
+<td width="50%" valign="top">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/network-agents-en-dark.png">
+  <img src="docs/img/network-agents-en-light.png" alt="Network: who works where, and folders shared by several agents">
+</picture>
+
+<sub>Network: who works where, and folders shared by several agents</sub>
+
+</td>
+</tr>
+</table>
 
 ## Install
 
@@ -43,6 +117,32 @@ mem sessions            recent sessions, all agents, all projects
 mem ui                  open the hub in the browser
 mem doctor              check every connection
 mem uninstall           show what install added; --yes removes it
+```
+
+What another agent sees when it picks up work in a folder (`mem resume`, from the demo hub):
+
+```
+# Resume: ~/code/acme-api
+
+## Handoff note left 12 min ago by Claude Code
+
+Rate limiter merged. Next: load test on staging with 200 req/min. Blocker: staging DB is small.
+
+## Thread resumed: the most recent in this folder
+
+### Claude Code, today 11:01: “Add rate limiting to the public API”
+
+Latest requests from the user (most recent last):
+- Add rate limiting to the public API
+- Make it 100 per minute per key
+
+Latest answer from the agent:
+
+> Rate limiting is in place in the middleware, with tests. Next: a load test on staging.
+
+## Other threads in this folder (not loaded: titles only)
+
+- yesterday 17:01 · Codex · “Review the auth module before the release” · id 96a94cb2
 ```
 
 In practice the agents run these commands themselves: the instruction block tells them to look at the memory before assuming anything, to run `mem resume` when you say "continue" or come from another agent, and to save durable facts with `mem add`. `mem add` refuses text that looks like a secret (keys, tokens): the memory holds where to find a secret, never the secret.
