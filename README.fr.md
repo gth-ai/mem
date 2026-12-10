@@ -13,7 +13,7 @@ Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw : passer de 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1d5c58" alt="MIT license"></a>
 <img src="https://img.shields.io/badge/python-3.9%2B-1d5c58" alt="Python 3.9+">
 <img src="https://img.shields.io/badge/dependencies-none-1d5c58" alt="aucune dépendance">
-<img src="https://img.shields.io/badge/platform-macOS-555" alt="macOS">
+<img src="https://img.shields.io/badge/plateforme-macOS%20%7C%20Linux-555" alt="macOS et Linux">
 <img src="https://img.shields.io/badge/langues-fran%C3%A7ais%20%7C%20anglais-555" alt="français et anglais">
 
 <br><br>
@@ -188,7 +188,7 @@ Clé facultative : `"no_em_dash": true` remplace les tirets cadratins par des de
 
 ## État
 
-Je m'en sers tous les jours sous macOS avec les agents cités plus haut. Linux devrait fonctionner pour l'essentiel (mêmes chemins, la page s'ouvre dans le navigateur par défaut), mais je ne l'ai pas testé ; Windows n'est pas pris en charge. Les agents changent souvent le format de leurs fichiers : si `mem doctor` signale un problème après la mise à jour d'un agent, ouvrir une issue.
+Je m'en sers tous les jours sous macOS avec les agents cités plus haut. Sous Linux, tout le cycle (install, doctor, resume, search, add, handoff, la page, uninstall) passe sur Debian avec Python 3.9, avec le hub de démonstration ; je n'y utilise pas d'agents au quotidien. Windows n'est pas pris en charge. Les agents changent souvent le format de leurs fichiers : si `mem doctor` signale un problème après la mise à jour d'un agent, ouvrir une issue.
 
 ## Licence
 

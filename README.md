@@ -13,7 +13,7 @@ Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw: switch agen
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1d5c58" alt="MIT license"></a>
 <img src="https://img.shields.io/badge/python-3.9%2B-1d5c58" alt="Python 3.9+">
 <img src="https://img.shields.io/badge/dependencies-none-1d5c58" alt="no dependencies">
-<img src="https://img.shields.io/badge/platform-macOS-555" alt="macOS">
+<img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-555" alt="macOS and Linux">
 <img src="https://img.shields.io/badge/languages-English%20%7C%20French-555" alt="English and French">
 
 <br><br>
@@ -188,7 +188,7 @@ Optional key: `"no_em_dash": true` replaces em dashes with colons in the notes `
 
 ## Status
 
-I use it every day on macOS with the agents listed above. Linux should mostly work (paths are the same, the page opens with your default browser) but I have not tested it; Windows is not supported. Agents change their file formats often: if `mem doctor` reports something wrong after an agent update, please open an issue.
+I use it every day on macOS with the agents listed above. On Linux, the whole cycle (install, doctor, resume, search, add, handoff, the page, uninstall) passes on Debian with Python 3.9, using the demo hub; I don't use agents there day to day. Windows is not supported. Agents change their file formats often: if `mem doctor` reports something wrong after an agent update, please open an issue.
 
 ## License
 
