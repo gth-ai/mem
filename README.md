@@ -10,10 +10,11 @@ Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw: switch agen
 
 <b>English</b> | <a href="README.fr.md">Français</a>
 
+<a href="https://github.com/gth-ai/mem/actions/workflows/test.yml"><img src="https://github.com/gth-ai/mem/actions/workflows/test.yml/badge.svg" alt="tests"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1d5c58" alt="MIT license"></a>
 <img src="https://img.shields.io/badge/python-3.9%2B-1d5c58" alt="Python 3.9+">
 <img src="https://img.shields.io/badge/dependencies-none-1d5c58" alt="no dependencies">
-<img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-555" alt="macOS and Linux">
+<img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-555" alt="macOS, Linux and Windows">
 <img src="https://img.shields.io/badge/languages-English%20%7C%20French-555" alt="English and French">
 
 <br><br>
@@ -94,7 +95,14 @@ git clone https://github.com/gth-ai/mem.git ~/.agents/mem
 python3 ~/.agents/mem/bin/mem install --lang en --name "Your first name"
 ```
 
-`--name` is how the instructions refer to you ("Sam should never have to repeat..."); it defaults to "the user". `mem install` links `~/.local/bin/mem` to the script: make sure `~/.local/bin` is on your `PATH`. Then check everything with:
+On Windows (PowerShell):
+
+```powershell
+git clone https://github.com/gth-ai/mem.git $HOME\.agents\mem
+py $HOME\.agents\mem\bin\mem install --lang en --name "Your first name"
+```
+
+`--name` is how the instructions refer to you ("Sam should never have to repeat..."); it defaults to "the user". `mem install` links `~/.local/bin/mem` to the script (on Windows it writes `mem.cmd` and `mem` there, like npm does): make sure `~/.local/bin` is on your `PATH`. Then check everything with:
 
 ```sh
 mem doctor
@@ -188,7 +196,7 @@ Optional key: `"no_em_dash": true` replaces em dashes with colons in the notes `
 
 ## Status
 
-I use it every day on macOS with the agents listed above. On Linux, the whole cycle (install, doctor, resume, search, add, handoff, the page, uninstall) passes on Debian with Python 3.9, using the demo hub; I don't use agents there day to day. Windows is not supported. Agents change their file formats often: if `mem doctor` reports something wrong after an agent update, please open an issue.
+I use it every day on macOS with the agents listed above. On every push, [`tests/smoke.py`](tests/smoke.py) runs on macOS, Linux and Windows with Python 3.9 and 3.12: it builds the demo hub, then checks install, doctor, resume, search, add, handoff, the startup hook run exactly as written into Claude Code's settings (cmd and bash on Windows), the MCP server as registered, the `mem` command from cmd, PowerShell and bash, the page, and uninstall. On Linux and Windows that proves mem works with files laid out the way it expects; I don't use agents there day to day, so where an agent stores its files on those systems is less tested than on macOS. Agents change their file formats often: if `mem doctor` reports something wrong after an agent update, please open an issue.
 
 ## License
 
