@@ -36,9 +36,17 @@ def check(name, ok, detail=""):
 def main():
     tmp = tempfile.mkdtemp(prefix="mem-smoke-")
     home = os.path.join(os.path.realpath(tmp), "home")
+    # A stand-in `gemini` on the PATH: mem only registers its MCP server where Gemini CLI is installed.
+    fake = os.path.join(os.path.realpath(tmp), "fakebin")
+    os.makedirs(fake)
+    with open(os.path.join(fake, "gemini.cmd" if WIN else "gemini"), "w") as fh:
+        fh.write("@echo off\r\n" if WIN else "#!/bin/sh\n")
+    if not WIN:
+        os.chmod(os.path.join(fake, "gemini"), 0o755)
     env = dict(os.environ, HOME=home, USERPROFILE=home, MEM_LANG="en", MEM_PORT=PORT, MEM_NO_UI="1",
-               PYTHONIOENCODING="utf-8")
-    env.pop("MEM_HUB", None)
+               PATH=fake + os.pathsep + os.environ.get("PATH", ""))
+    for k in ("MEM_HUB", "PYTHONIOENCODING", "PYTHONUTF8"):
+        env.pop(k, None)
     acme = os.path.join(home, "code", "acme-api")
 
     def run(argv, cwd=None, inp=None, shell=False, extra=None):
@@ -57,6 +65,12 @@ def main():
         check("demo hub and install", r.returncode == 0 and os.path.isdir(acme), r.stdout + r.stderr)
         if r.returncode:
             return
+
+        r = mem("install", "--lang", "en")
+        settings = json.load(open(os.path.join(home, ".claude", "settings.json"), encoding="utf-8"))
+        n = sum(1 for e in settings.get("hooks", {}).get("SessionStart", []) for h in e.get("hooks", [])
+                if "hook claude" in h.get("command", ""))
+        check("a second install changes nothing", r.returncode == 0 and n == 1, r.stdout + r.stderr)
 
         r = mem("doctor")
         last = [x for x in r.stdout.splitlines() if x.strip()][-1:] or [""]
@@ -116,6 +130,21 @@ def main():
         if WIN and shutil.which("bash"):
             r = run([shutil.which("bash"), "-c", "mem search deploy"], extra={"PATH": path})
             check("`mem` runs from the PATH (bash)", "deploy-pipeline" in r.stdout, (r.stdout[:400], r.stderr))
+
+        # The command exactly as the instruction block tells agents to run it, in every shell at hand.
+        block = open(os.path.join(home, ".claude", "CLAUDE.md"), encoding="utf-8").read()
+        import re
+        m = re.search(r"`([^`\s]+/mem(?:\.cmd)?)`", block)
+        check("instruction block names the command", bool(m), block[:600])
+        if m:
+            cmd = m.group(1) + " search deploy"
+            shells = [("default shell", None)]
+            if WIN:
+                shells += [(n, shutil.which(n)) for n in ("powershell", "bash") if shutil.which(n)]
+            for label, sh in shells:
+                argv = cmd if not sh else ([sh, "-NoProfile", "-Command", cmd] if label == "powershell" else [sh, "-c", cmd])
+                r = run(argv, shell=sh is None)
+                check("block command runs (%s)" % label, "deploy-pipeline" in r.stdout, (cmd, r.stdout[:300], r.stderr[:600]))
 
         # The page.
         r = mem("ui", "--no-open")
