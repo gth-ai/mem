@@ -170,7 +170,7 @@ def build():
             lines.append(jl({"type": "gemini", "content": answer, "timestamp": iso(end)}))
             write(os.path.join(tmp, "chats", "session-%s.jsonl" % sid), "\n".join(lines) + "\n", end)
 
-    env = dict(os.environ, HOME=ROOT, MEM_LANG=LANG, MEM_PORT=os.environ.get("MEM_PORT", "7799"), MEM_NO_UI="1")
+    env = dict(os.environ, HOME=ROOT, USERPROFILE=ROOT, MEM_LANG=LANG, MEM_PORT=os.environ.get("MEM_PORT", "7799"), MEM_NO_UI="1")
     subprocess.run([sys.executable, MEM, "install", "--lang", LANG, "--name", "Sam"], env=env, check=True,
                    stdout=subprocess.DEVNULL)
     for proj, agent, note in HANDOFFS:
