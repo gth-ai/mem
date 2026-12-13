@@ -21,10 +21,10 @@ import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from memlib import threads, retrieval
+from memlib import threads, retrieval, history, quality
 from functools import lru_cache
 
-RELEASE = "1.3.0"
+RELEASE = "1.4.0"
 VERSION = "4"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
@@ -433,7 +433,7 @@ def parse_memory(path):
                     meta[m.group(1)] = val.strip("'")
             body = text[end + 4:].lstrip("\n")
     stem = os.path.basename(path)[:-3] if path.endswith(".md") else os.path.basename(path)
-    title = meta.get("name") or meta.get("title")
+    title = meta.get("title") or meta.get("name")
     if not title:
         m = re.search(r"^#+\s+(.+)$", body, re.M)
         title = m.group(1).strip() if m else stem
@@ -1497,6 +1497,80 @@ def cmd_path(args):
     return 0
 
 
+def write_memory(path, text, title, reason, author="", expected=None):
+    index = os.path.join(os.path.dirname(path), "MEMORY.md")
+    if is_link(path) or is_link(index) or is_link(os.path.dirname(path)):
+        raise ValueError(L("Lien non autorisé pour cette écriture.", "Cannot write through a link."))
+    if expected is not None and (not os.path.isfile(path) or history.digest(read_text(path)) != expected):
+        raise ValueError(L("La mémoire a changé, réessayer.", "Memory changed, try again."))
+    if os.path.exists(path):
+        history.snapshot(HUB, path, ui_memory_meta(path)["title"], "before-" + reason, atomic_write)
+    atomic_write(path, text, 0o600)
+    update_memory_index(path, title, parse_memory(path)["desc"], author)
+    history.snapshot(HUB, path, title, reason, atomic_write)
+
+
+def public_history(path):
+    return [{key: row[key] for key in ("id", "ts", "reason")} for row in history.history(HUB, path)]
+
+
+def cmd_history(args):
+    cwd = real(args.cwd or os.getcwd())
+    stores = all_stores()
+    hits = find_memory(args.name, stores, cwd)
+    if len(hits) != 1:
+        raise ValueError(L("Indiquer une mémoire unique.", "Specify one memory."))
+    path = os.path.abspath(hits[0])
+    if not any(path in st["files"] and st["kind"] == "projet" for st in stores):
+        raise ValueError(L("Seules les mémoires de projet sont gérées.", "Project memories only."))
+    current = read_text(path)
+    if args.cmd == "restore":
+        item = next((r for r in history.history(HUB, path) if r["id"] == args.version), None)
+        if not item:
+            raise ValueError(L("Version absente.", "Unknown version."))
+        print(history.compare([item], args.version, None, current, redact))
+        if args.yes:
+            write_memory(path, item["text"], item["title"], "restore", expected=history.digest(current))
+            refresh()
+            print(L("Restaurée.", "Restored."))
+        else:
+            print(L("Aperçu. Confirmer avec --yes.", "Preview. Confirm with --yes."))
+        return 0
+    if args.snapshot:
+        history.snapshot(HUB, path, ui_memory_meta(path)["title"], "manual", atomic_write)
+    if args.diff:
+        diff = history.compare(history.history(HUB, path), args.diff, args.against, current, redact)
+        if diff is None:
+            raise ValueError(L("Version absente.", "Unknown version."))
+        print(diff)
+    else:
+        rows = public_history(path)
+        if args.json:
+            print(json.dumps(rows))
+        elif not rows:
+            print(L("Aucun historique. Ajouter --snapshot pour commencer.", "No versions. Use --snapshot to start."))
+        else:
+            for item in rows:
+                print(item["id"], time.strftime("%Y-%m-%d %H:%M", time.localtime(item["ts"])), item["reason"])
+    return 0
+
+
+def cmd_audit(args):
+    stores = all_stores()
+    scope = None
+    if args.here:
+        _, chain = memory_chain(real(args.cwd or os.getcwd()), stores)
+        scope = {st["dir"] for _, _, st in chain}
+    rows = quality.audit(stores, parse_memory, args.days, scope)
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        print(L("%d signalements à vérifier", "%d items to review") % len(rows))
+        for r in rows:
+            print("[%s]" % r["kind"], r["path"], r.get("other", ""), redact(r.get("detail", "")))
+    return 0
+
+
 def update_memory_index(path, title, desc, agent):
     name = os.path.basename(path)
     index = os.path.join(os.path.dirname(path), "MEMORY.md")
@@ -1548,9 +1622,7 @@ def cmd_add(args):
     today = time.strftime("%Y-%m-%d")
     text = (("---\nname: %s\ndescription: %s\nmetadata:\n  type: %s\n  " + L("auteur", "author") + ": %s\n  date: %s\n---\n\n%s\n")
             % (name, json.dumps(one_line(desc, 300), ensure_ascii=False), args.type, agent, today, body))
-    os.makedirs(d, exist_ok=True)
-    atomic_write(path, text, 0o644)
-    update_memory_index(path, args.title, desc, agent)
+    write_memory(path, text, args.title, "update" if exists else "add", agent)
     refresh()
     print(("%s" + COLON + "%s") % (L("Mémoire mise à jour", "Memory updated") if exists else L("Mémoire enregistrée", "Memory saved"), path))
     print(L("Portée : %s. Visible de tous les agents (index : %s).", "Scope: %s. Visible to every agent (index: %s).") % (L("globale", "global") if real(root) == real(HOME) else root, INDEX_FILE))
@@ -3049,6 +3121,7 @@ def ui_memory(path):
         return None
     meta = ui_memory_meta(path)
     meta["text"] = read_text(path)
+    meta["versions"] = public_history(path)
     return meta
 
 
@@ -3323,6 +3396,15 @@ def ui_serve(port):
                         data = ui_overview()
                     elif u.path == "/api/memory":
                         data = ui_memory(q.get("path", ""))
+                    elif u.path == "/api/work":
+                        data = {"threads": [dict(r, fields=threads.summary(r)) for r in work_list()]}
+                    elif u.path == "/api/audit":
+                        data = {"items": quality.audit(ui_stores(), parse_memory)}
+                    elif u.path == "/api/diff":
+                        memory = ui_memory(q.get("path", ""))
+                        diff = history.compare(history.history(HUB, memory["path"]), q.get("left"),
+                                               q.get("right"), memory["text"], redact) if memory else None
+                        data = {"diff": diff} if diff is not None else None
                     elif u.path == "/api/search":
                         data = ui_search(q.get("q", ""))
                     elif u.path == "/api/sessions":
@@ -3480,6 +3562,9 @@ def help_text():
 Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien répéter.
 
   mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
+  mem audit               signaler les mémoires à vérifier
+  mem history <nom>       versions, --diff ID compare
+  mem restore <nom> ID    aperçu de la restauration, --yes pour appliquer
   mem thread [nom]        relier les sessions (--link ID) et noter les décisions (--decision)\n  mem resume              reprendre le travail qu'un autre agent a laissé ici (un fil à la fois)
   mem search <mots>       chercher dans toutes les mémoires de tous les projets
   mem show <nom>          lire une mémoire
@@ -3495,6 +3580,9 @@ Python 3.9+, bibliothèque standard seulement. Langue : MEM_LANG=fr|en ou `mem i
 Antigravity, Gemini CLI, Grok...), so work moves from one agent to another without repeating anything.
 
   mem                     context of the current folder (memories + latest work by any agent)
+  mem audit               list memory review suggestions
+  mem history <name>      versions, --diff ID to compare
+  mem restore <name> ID   preview a restore, --yes to apply
   mem thread [name]       link sessions (--link ID) and record decisions (--decision)\n  mem resume              pick up the work another agent left here (one thread at a time)
   mem search <words>      search every memory of every project
   mem show <name>         read a memory
@@ -3508,7 +3596,7 @@ Memories stay where each agent writes them; the hub (~/.agents/memory) only link
 Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --lang`."""
 
 
-COMMANDS = ("thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
+COMMANDS = ("audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
             "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "help")
 
 
@@ -3572,6 +3660,23 @@ def main(argv):
     checkpoints(p)
     p.add_argument("--id", help=L("session liée à la note", "attach to a session"))
 
+    p = common(sub.add_parser("audit", help=L("repérer les mémoires à vérifier", "review memory quality")))
+    p.add_argument("--here", action="store_true")
+    p.add_argument("--days", type=int, default=180)
+    p.add_argument("--json", action="store_true")
+
+    p = common(sub.add_parser("history", help=L("versions et différences", "versions and differences")))
+    p.add_argument("name")
+    p.add_argument("--snapshot", action="store_true", help=L("enregistrer la version actuelle", "save current version"))
+    p.add_argument("--diff", metavar="VERSION")
+    p.add_argument("--against", metavar="VERSION")
+    p.add_argument("--json", action="store_true")
+
+    p = common(sub.add_parser("restore", help=L("restaurer une version", "restore a revision")))
+    p.add_argument("name")
+    p.add_argument("version")
+    p.add_argument("--yes", action="store_true", help=L("appliquer la restauration", "apply the restore"))
+
     p = common(sub.add_parser("thread", help=L("relier des sessions et noter les décisions", "link sessions and record decisions")))
     p.add_argument("thread", nargs="?")
     p.add_argument("--link", action="append", default=[], metavar="ID")
@@ -3620,6 +3725,7 @@ def main(argv):
 
     args = ap.parse_args(argv)
     fn = {
+        "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
         "thread": cmd_thread, "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
         "add": cmd_add, "handoff": cmd_handoff, "sessions": cmd_sessions, "list": cmd_list,
         "path": cmd_path, "index": cmd_index, "install": cmd_install, "uninstall": cmd_uninstall, "doctor": cmd_doctor,

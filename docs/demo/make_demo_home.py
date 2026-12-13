@@ -178,6 +178,24 @@ def build():
         idx = next(i for i, row in enumerate(SESSIONS) if row[:2] == (agent, proj))
         subprocess.run([sys.executable, MEM, "handoff", note, "--id", str(uuid.uuid5(uuid.NAMESPACE_URL, "mem-demo-%d" % idx))], cwd=PROJECTS[proj], check=True,
                        env=dict(env, MEM_AGENT=agent), stdout=subprocess.DEVNULL)
+    def checkpoint(proj, *args):
+        subprocess.run([sys.executable, MEM, *args], cwd=PROJECTS[proj], check=True,
+                       env=dict(env, MEM_AGENT="demo", MEM_SESSION_ID="demo"), stdout=subprocess.DEVNULL)
+
+    def session(n):
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, "mem-demo-%d" % n))
+
+    checkpoint("acme-api", "thread", "api", "--link", session(15), "--link", session(1),
+               "--goal", tr("Protect the public API", "Protéger l’API publique"),
+               "--decision", tr("Rotate refresh tokens", "Renouveler les jetons à chaque utilisation"))
+    checkpoint("acme-api", "handoff", "--thread", "api", "--id", session(0),
+               "--done", tr("Rate limiting in middleware", "Limite de débit dans le middleware"),
+               "--files", "middleware.py", "--next", tr("Load test on staging", "Test de charge en préproduction"))
+    checkpoint("photo-app", "thread", "photos", "--link", session(5), "--status", "waiting",
+               "--blocker", tr("Waiting for sample images", "En attente des images de test"))
+    checkpoint("docs-site", "thread", "docs", "--link", session(9), "--status", "done")
+    checkpoint("acme-api", "add", "Release", "--desc", "v1")
+    checkpoint("acme-api", "add", "Release", "--desc", "v2", "--update")
     print("Demo home ready: %s" % ROOT)
 
 

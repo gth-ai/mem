@@ -17,6 +17,8 @@
   </div>
   <nav class="tabs" aria-label="Vues" data-en-aria-label="Views">
     <a href="#apercu" data-view="apercu" data-en="Overview">Aperçu</a>
+    <a href="#fils" data-view="fils" data-en="Threads">Fils</a>
+    <a href="#qualite" data-view="qualite" data-en="Review">Qualité</a>
     <a href="#reseau" data-view="reseau" data-en="Network">Réseau</a>
     <a href="#memoires" data-view="memoires" data-en="Memories">Mémoires</a>
     <a href="#activite" data-view="activite" data-en="Activity">Activité</a>
@@ -35,6 +37,25 @@
 </header>
 
 <main>
+  <section id="view-fils" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Work threads">Fils de travail</h1>
+        <p class="lede" data-en="Follow the same task from one agent to another. Select a source to read the conversation.">Suis le même travail d’un agent à l’autre. Sélectionne une source pour lire la conversation.</p>
+      </div>
+      <div class="filters" id="work-filters"></div>
+    </div>
+    <div id="work" aria-live="polite"></div>
+  </section>
+  <section id="view-qualite" class="view page" hidden>
+    <div class="pagehead">
+      <div>
+        <h1 data-en="Memory review">Qualité des mémoires</h1>
+        <p class="lede" data-en="Check these suggestions before editing. Memories expire on their review date or are flagged after 180 days without changes.">Vérifie ces suggestions avant toute modification. Une mémoire est signalée à son échéance ou après 180 jours sans modification.</p>
+      </div>
+    </div>
+    <div id="audit" aria-live="polite"></div>
+  </section>
   <section id="view-reseau" class="view page" hidden>
     <div class="pagehead">
       <div>

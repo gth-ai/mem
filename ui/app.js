@@ -250,6 +250,7 @@ async function openMemory(path) {
   const box = $("#reader");
   try {
     const m = await api("/api/memory", { path });
+    if (state.mem !== path) return;
     const store = state.overview.stores.find(s => s.memories.some(x => x.path === path));
     const inner = h("div", { class: "inner" },
       h("button", { class: "ghost back", type: "button", onclick: closeReader }, t("Retour à la liste", "Back to the list")),
@@ -261,7 +262,7 @@ async function openMemory(path) {
         m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: t("notée par ", "noted by ") + agentName(m.author) }) : null,
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
       h("div", { class: "pathrow" }, h("code", { text: tilde(m.path) }), copyButton(m.path, t("Chemin", "Path"))),
-      markdown(stripFrontmatter(m.text)));
+      versionPanel(m), markdown(stripFrontmatter(m.text)));
     box.replaceChildren(inner);
     box.scrollTop = 0;
   } catch (e) {
@@ -390,7 +391,7 @@ async function loadRelais() {
       return;
     }
     box.replaceChildren(h("div", { class: "card" }, d.notes.map(n => h("div", { class: "note" },
-      h("div", { class: "meta" }, h("span", { class: "chip agent " + n.agent.toLowerCase().split(" ")[0], text: n.agent }), h("span", { text: ago(n.ts) })),
+      h("div", { class: "meta" }, h("span", { class: "chip agent " + n.agent.toLowerCase().split(" ")[0], text: n.agent }), h("span", { text: ago(n.ts) }), n.session && h("code", { text: n.session.slice(0,8) })),
       h("div", { class: "w", text: tilde(n.where) }), h("p", { text: n.text })))));
   } catch (e) { box.replaceChildren(h("div", { class: "empty", text: e.message })); }
 }
@@ -630,7 +631,111 @@ async function loadReseau(quiet) {
 
 // ───────── navigation ─────────
 
-const VIEWS = ["apercu", "reseau", "memoires", "activite", "agents", "relais"];
+const statuses = {active: t("En cours","Active"), waiting: t("En attente","Waiting"), done: t("Terminé","Done")};
+const fieldLabels = {goal:t("Objectif","Goal"), decision:t("Décisions","Decisions"), done:t("Terminé","Completed"),
+  doing:t("En cours","In progress"), files:t("Fichiers","Files"), next:t("Prochaine étape","Next step"),
+  blocker:t("Blocages","Blockers"), note:"Note"};
+let workStatus = "";
+
+function threadCard(row) {
+  const cmd = "mem resume --thread " + row.name;
+  const head = h("header", {}, h("div", {}, h("h2",{text: row.name}), h("small",{text:tilde(row.root)})),
+    h("span", {class: "phase " + row.status, text:statuses[row.status]}));
+  const sources = h("div", {class:"sources"});
+  const path = h("ol",{class:"journey"},row.sessions.map(s =>
+    h("li",{},h("button",{class:"ghost",type:"button",title:s.title,onclick:()=>{
+      sources.hidden = false;
+      fillSession(s, sources);
+    }},h("span",{class:"chip agent "+s.agent,text:agentName(s.agent)}), " ",s.id.slice(0,8)))));
+  const data = h("dl");
+  for (const [key,label] of Object.entries(fieldLabels)) {
+    const entries = row.fields[key] || [];
+    if (!entries.length) continue;
+    data.append(h("dt",{text:label}),h("dd",{},entries.map(entry => {
+      const ref = row.sessions.find(x=>x.id === entry.source);
+      return h("div",{},entry.value," ",ref ? h("button",{type:"button",class:"reference", title:ref.title,onclick:()=>{
+        sources.hidden = false;
+        fillSession(ref,sources);
+      },text:agentName(ref.agent)+" · "+ref.id.slice(0,8)}) : h("small",{text:agentName(entry.agent)}));
+    })));
+  }
+  sources.className = "detail";
+  sources.hidden = true;
+  const updates = h("details", {class:"journal"}, h("summary",{text:t("Historique du fil","Thread history")}),
+    row.updates.slice().reverse().map(event => h("div",{class:"note"}, h("small",{text:agentName(event.agent)+" · "+ago(event.ts)+" · "+statuses[event.status]}),
+      Object.entries(event.fields).map(([key,value]) => h("p",{},h("strong",{text: fieldLabels[key]}),"  ",value)))));
+  return h("article",{class:"card work-card"},head,path,sources,data,updates,
+    h("footer",{},h("code",{text:cmd}),copyButton(cmd,t("Commande","Command"))));
+}
+
+async function loadWork() {
+  const box = $("#work");
+  try {
+    const {threads} = await api("/api/work");
+    const order = Object.keys(statuses);
+    threads.sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status));
+    const render = () => {
+      $("#work-filters").replaceChildren(...Object.entries({"":t("Tous","All"),...statuses}).map(([key,label])=>
+        h("button",{class:"toggle",type:"button","aria-pressed":String(workStatus===key),
+          onclick:()=>{workStatus=key; render();}},label+" · "+threads.filter(r=>!key||r.status===key).length)));
+      const visible = threads.filter(r=>!workStatus||r.status===workStatus);
+      box.replaceChildren(...visible.map(threadCard));
+      if (!visible.length) box.append(h("div",{class:"card empty"},
+        threads.length ? t("Aucun fil à cette étape.","No threads in this state.") :
+          t("Relie la première session depuis le dossier du projet.","Link the first session from your project folder."),
+        !threads.length ? h("p",{},h("code",{text:"mem thread app --link ID"})) : null));
+    };
+    render();
+  } catch(e) {box.textContent = e.message;}
+}
+
+async function loadAudit() {
+  const box = $("#audit");
+  const names = {conflict:t("Contradictions possibles","Possible contradictions"),duplicate:t("Doublons","Duplicates"),
+    similar:t("Contenu similaire","Similar content"), stale:t("À revalider","Review dates"),
+    broken:t("Renvois sans cible","Broken links"), ambiguous:t("Renvois ambigus","Ambiguous links")};
+  try {
+    const {items} = await api("/api/audit");
+    const link = path => h("button",{type:"button",class:"reference",title:tilde(path),onclick:()=>openMemory(path),
+      text:path.split(/[\\/]/).pop()});
+    box.replaceChildren();
+    for (const [kind,label] of Object.entries(names)) {
+      const group = items.filter(row=>row.kind===kind);
+      if (!group.length) continue;
+      box.append(h("section",{class:"card work-card"},h("h2",{text:label+" · "+group.length}),
+        group.map(item=>h("div",{class:"finding"},link(item.path),item.other?link(item.other):null,
+          h("span",{text:item.detail||""})))));
+    }
+    if (!items.length) box.append(h("div",{class:"card empty",text:t("Aucun signalement.","Nothing to review.")}));
+  } catch(e) {box.textContent = e.message;}
+}
+
+function versionPanel(memory) {
+  if (!memory.versions.length) return null;
+  const select = title => h("select",{"aria-label":title},memory.versions.map((r,i)=>
+    h("option",{value:r.id,text:"#"+(memory.versions.length-i)+" · "+new Date(r.ts*1000).toLocaleString(LOCALE)})));
+  const left = select(t("Version initiale","From revision")), right = select(t("Version finale","To revision"));
+  left.selectedIndex = Math.min(1,memory.versions.length-1);
+  right.prepend(h("option",{value:"",text:t("Version actuelle","Current version")}));
+  right.value="";
+  const output=h("pre",{class:"changes","aria-live":"polite"});
+  const render = async () => {
+    const pair = [left.value,right.value];
+    try {
+      const res = await api("/api/diff",{path:memory.path,left:pair[0],right:pair[1]});
+      if (left.value!==pair[0] || right.value!==pair[1]) return;
+      output.replaceChildren(...(res.diff || t("Versions identiques","Identical versions")).split("\n").map(line =>
+        h("span",{class:line.startsWith("+")?"added":line.startsWith("-")?"removed":"",text:line+"\n"})));
+    } catch(e) {output.textContent=e.message;}
+  };
+  left.onchange = right.onchange = render;
+  const panel = h("details",{class:"versions"},h("summary",{text:t("Comparer les versions","Compare versions")+" · "+memory.versions.length}),
+    h("div",{class:"version-pick"},left," → ",right),output);
+  panel.ontoggle = () => {if (panel.open) render();};
+  return panel;
+}
+
+const VIEWS = ["fils", "qualite", "apercu", "reseau", "memoires", "activite", "agents", "relais"];
 function currentView() { const v = location.hash.replace("#", ""); return VIEWS.includes(v) ? v : "apercu"; }
 
 function showView() {
@@ -640,6 +745,8 @@ function showView() {
     if (a.dataset.view === v) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   }
   if (v !== "memoires") closeReader();
+  if (v === "fils") loadWork();
+  if (v === "qualite") loadAudit();
   if (v === "apercu") loadApercu();
   if (v === "reseau") loadReseau();
   if (v === "activite") loadSessions();
@@ -661,7 +768,7 @@ async function refreshAll(announce) {
     await loadOverview();
     if (state.query) onSearch();
     const v = currentView();
-    if (v === "apercu") { if (!$("#view-apercu").hidden) loadApercu(); } else if (v === "reseau") loadReseau(); else if (v === "activite") loadSessions(); else if (v === "agents") loadAgents(); else if (v === "relais") loadRelais();
+    if (v === "fils") loadWork(); else if (v === "qualite") loadAudit(); else if (v === "apercu") { if (!$("#view-apercu").hidden) loadApercu(); } else if (v === "reseau") loadReseau(); else if (v === "activite") loadSessions(); else if (v === "agents") loadAgents(); else if (v === "relais") loadRelais();
     if (v !== "agents") api("/api/agents").then(d => setHealth(d.healthy)).catch(() => {});
     if (announce) toast(t("Hub relu", "Hub reloaded"));
   } catch (e) {

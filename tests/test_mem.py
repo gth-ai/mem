@@ -149,3 +149,32 @@ class Retrieval(Sandbox):
         self.assertIn("catalog.md", self.mem("search", "eggplant"))
         self.assertIn("catalog.md", self.mem("search", "listings"))
         self.mem("search", "piano", code=1)
+
+
+class Maintenance(Sandbox):
+    def test_history_diff_restore(self):
+        self.mem("add", "Rule", "--desc", "One")
+        self.mem("add", "Rule", "--desc", "Two", "--update")
+        versions = json.loads(self.mem("history", "rule", "--json"))
+        self.assertEqual(len(versions), 2)
+        old = versions[-1]["id"]
+        diff = self.mem("history", "rule", "--diff", old)
+        self.assertIn("-One", diff)
+        self.assertIn("+Two", diff)
+        self.mem("restore", "rule", old)
+        self.assertIn("Two", self.mem("show", "rule"))
+        self.mem("restore", "rule", old, "--yes")
+        self.assertIn("One", self.mem("show", "rule"))
+        self.assertIn("One", (self.memories / "MEMORY.md").read_text(encoding="utf8"))
+        self.assertEqual(len(json.loads(self.mem("history", "rule", "--json"))), 3)
+        self.mem("restore", "rule", "../wrong", "--yes", code=1)
+        self.mem("add", "Bad", "--name", "../bad", "--desc", "no", code=1)
+
+    def test_read_only_review(self):
+        self.mem("add", "A", "--desc", "Runtime: Python\n[[missing]]")
+        self.mem("add", "B", "--desc", "Runtime: Rust")
+        self.mem("add", "C", "--desc", "Runtime: Rust")
+        os.utime(self.memories / "a.md", (time.time() - 200 * 86400,) * 2)
+        results = json.loads(self.mem("audit", "--json", "--here"))
+        self.assertEqual({r["kind"] for r in results}, {"conflict", "broken", "duplicate", "stale"})
+        self.assertIn("Rust", self.mem("show", "b"))
