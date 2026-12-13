@@ -31,11 +31,19 @@ Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw : passer de 
 J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw. Chacun garde sa propre mémoire et son propre historique ; passer de l'un à l'autre voulait dire tout réexpliquer. `mem` règle ça. Tous les agents lisent et écrivent la même mémoire en Markdown, et n'importe lequel reprend là où un autre s'est arrêté, dans le même dossier, sans me redemander le contexte.
 
 - **Une mémoire, des fichiers simples.** Les mémoires sont des fichiers Markdown avec un court en-tête. Elles restent là où chaque agent les écrit déjà ; `mem` les relie et les indexe dans `~/.agents/memory`.
-- **Reprendre un travail.** `mem resume` lit les historiques locaux de tous les agents et donne les dernières demandes et réponses d'un fil, quel que soit l'agent qui l'a mené, avec la note de relais laissée pour le suivant.
+- **Reprendre un travail.** Une session par identifiant ou sujet, ou plusieurs sessions reliées dans un fil nommé. Les décisions et les prochaines étapes indiquent leur source.
 - **Tous les agents sont au courant.** `mem install` ajoute un court bloc de consignes aux instructions globales de chaque agent, un hook de démarrage là où l'agent en accepte un, et un serveur MCP en lecture seule pour les agents sans terminal.
 - **Un hub local pour tout voir.** `mem ui` ouvre une page en lecture seule sur `127.0.0.1` : les mémoires, l'activité des agents sur une même ligne de temps, un réseau de qui travaille où et des mémoires qui se renvoient les unes aux autres, l'état des branchements, les notes de relais.
-- **Rien ne sort de la machine.** Aucun appel réseau, aucune dépendance : un seul fichier Python (3.9 ou plus, bibliothèque standard) et quelques fichiers statiques pour la page.
+- **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
+
+## Nouveautés de la v2.0
+
+Retrouve une conversation par son sujet, relie-la à une session d’un autre agent et consulte les décisions dans le hub. Vérifie les contradictions possibles, compare deux versions et restaure une fiche. Tu peux aussi synchroniser les éléments choisis entre deux machines.
+
+**[Guide v2.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
+
+![Fil de démonstration entre Claude Code et Codex](docs/img/threads-fr.png)
 
 ## Le hub en images
 
@@ -121,6 +129,13 @@ mem search <mots>       chercher dans toutes les mémoires de tous les projets
 mem show <nom>          lire une mémoire
 mem add "<titre>" --desc "<une ligne>" --body "<détail>"   mémoriser un fait durable (--global : valable partout)
 mem handoff "<état, prochaine étape, points bloquants>"     laisser une note avant de changer d'agent
+mem thread              lister les fils nommés du projet
+mem resume --thread NOM reprendre la fiche et la dernière conversation liée
+mem search --sessions MOTS    chercher aussi dans les conversations
+mem audit               repérer les fiches à vérifier
+mem history NOM         afficher les versions
+mem restore NOM VERSION prévisualiser la restauration
+mem sync --help         choisir les éléments à échanger
 mem sessions            sessions récentes, tous agents, tous projets
 mem ui                  ouvrir le hub dans le navigateur
 mem doctor              vérifier chaque branchement
@@ -195,6 +210,8 @@ Clé facultative : `"no_em_dash": true` remplace les tirets cadratins par des de
 `mem ui` sert le hub sur `http://127.0.0.1:7717/`. Elle n'écoute que sur cette machine, refuse toute requête adressée à un autre nom d'hôte, est en lecture seule et n'ouvre que les mémoires présentes dans l'index. Elle se relance seule au démarrage d'une session Claude Code, Antigravity ou Gemini CLI ; `mem ui --stop` l'arrête pour de bon.
 
 ## État
+
+Les [tests de régression](tests/test_mem.py) couvrent les fils, les recherches, les versions et deux machines simulées.
 
 Je m'en sers tous les jours sous macOS avec les agents cités plus haut. À chaque envoi sur GitHub, [`tests/smoke.py`](tests/smoke.py) tourne sous macOS, Linux et Windows avec Python 3.9 et 3.12 : il construit le hub de démonstration, puis vérifie install, doctor, resume, search, add, handoff, le hook de démarrage lancé tel qu'il est écrit dans les réglages de Claude Code (cmd et bash sous Windows), le serveur MCP tel qu'il est déclaré, la commande `mem` depuis cmd, PowerShell et bash, la page, et uninstall. Sous Linux et Windows, cela prouve que mem fonctionne avec des fichiers rangés comme il s'y attend ; je n'y utilise pas d'agents au quotidien, donc l'endroit où chaque agent range ses fichiers sur ces systèmes est moins éprouvé que sous macOS. Les agents changent souvent le format de leurs fichiers : si `mem doctor` signale un problème après la mise à jour d'un agent, ouvrir une issue.
 

@@ -31,11 +31,19 @@ Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw: switch agen
 I use several coding agents on the same machine: Claude Code, Codex, Antigravity, Gemini CLI, Grok, Hermes, OpenClaw. Each one keeps its own memory and its own history, so switching from one to another meant explaining everything again. `mem` fixes that. Every agent reads and writes the same Markdown memory, and any agent can pick up where another one stopped, in the same folder, without asking me for the context.
 
 - **One memory, plain files.** Memories are Markdown files with a small front matter. They stay where each agent already writes them; `mem` links and indexes them in `~/.agents/memory`.
-- **Picking up work.** `mem resume` reads the local session histories of every agent and gives the latest requests and answers of one thread, whichever agent ran it, plus the handoff note left for the next one.
+- **Resume a task.** Select one session by ID or topic, or follow several sessions in a named thread. Decisions and next steps link back to their sources.
 - **Every agent knows about it.** `mem install` adds a short instruction block to each agent's global instructions, a startup hook where the agent supports one, and a read-only MCP server for agents without a terminal.
 - **A local hub to look at it.** `mem ui` opens a read-only page on `127.0.0.1`: memories, agent activity on one timeline, a network view of which agent works where and which memories link to each other, connection status, handoff notes.
-- **Nothing leaves the machine.** No network calls, no dependencies: one Python file (3.9+, standard library) and a few static files for the page.
+- **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
+
+## New in v2.0
+
+Find a conversation by topic, link it to another agent’s session and see decisions in the hub. Review potential conflicts, compare revisions and restore a memory. You can also sync selected items between machines.
+
+**[v2.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
+
+![Demo handoff between Claude Code and Codex](docs/img/threads-en.png)
 
 ## A look at the hub
 
@@ -121,6 +129,13 @@ mem search <words>      search every memory of every project
 mem show <name>         read a memory
 mem add "<title>" --desc "<one line>" --body "<details>"   save a durable fact (--global: valid everywhere)
 mem handoff "<state, next step, blockers>"                  leave a note before switching agents
+mem thread              list named project threads
+mem resume --thread NAME      resume a checkpoint and its latest linked session
+mem search --sessions WORDS   also search recent conversations
+mem audit               list memories to review
+mem history NAME        show versions
+mem restore NAME VERSION      preview a restore
+mem sync --help         select items to exchange
 mem sessions            recent sessions, all agents, all projects
 mem ui                  open the hub in the browser
 mem doctor              check every connection
@@ -195,6 +210,8 @@ Optional key: `"no_em_dash": true` replaces em dashes with colons in the notes `
 `mem ui` serves the hub on `http://127.0.0.1:7717/`. It listens on this machine only, refuses requests addressed to any other host name, is read-only and only opens memories that are in the index. It restarts by itself when a Claude Code, Antigravity or Gemini CLI session starts; `mem ui --stop` stops it for good.
 
 ## Status
+
+The [regression suite](tests/test_mem.py) covers threads, retrieval, revisions and two simulated machines.
 
 I use it every day on macOS with the agents listed above. On every push, [`tests/smoke.py`](tests/smoke.py) runs on macOS, Linux and Windows with Python 3.9 and 3.12: it builds the demo hub, then checks install, doctor, resume, search, add, handoff, the startup hook run exactly as written into Claude Code's settings (cmd and bash on Windows), the MCP server as registered, the `mem` command from cmd, PowerShell and bash, the page, and uninstall. On Linux and Windows that proves mem works with files laid out the way it expects; I don't use agents there day to day, so where an agent stores its files on those systems is less tested than on macOS. Agents change their file formats often: if `mem doctor` reports something wrong after an agent update, please open an issue.
 

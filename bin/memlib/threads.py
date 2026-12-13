@@ -77,3 +77,34 @@ def summary(record):
             elif value == "-":
                 rows[key] = []
     return rows
+
+
+def extract(users, answers):
+    """Best-effort summary for unnamed work. Extract labels instead of inferring decisions."""
+    fields = {}
+    if users:
+        fields["goal"] = users[0][1]
+    labels = {
+        "decision": "décisions?|decisions?|choix",
+        "done": "fait|terminé|réalisé|done|completed",
+        "doing": "travail en cours|en cours|in progress|working on",
+        "next": "prochaine étape|suite|next steps?|next|ensuite",
+        "blocker": "points? bloquants?|blocages?|blockers?|blocked by",
+        "files": "fichiers(?: concernés)?|files(?: changed)?",
+    }
+    files = []
+    for _, text in answers[-6:]:
+        for line in text.splitlines():
+            line = line.strip(" -*#").replace("**", "")
+            if not line or len(line) > 1800:
+                continue
+            for key, pattern in labels.items():
+                found = re.match(r"(?:" + pattern + r")s*:s*(.+)", line, re.I)
+                if found:
+                    fields[key] = found[1]
+            for f in re.findall(r"`([w./-]{1,130}.(?:py|js|ts|css|html|md|rs|go|json|ya?ml))`", line):
+                if f not in files:
+                    files.append(f)
+    if files:
+        fields.setdefault("files", ", ".join(files[:8]))
+    return fields

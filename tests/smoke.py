@@ -43,7 +43,7 @@ def main():
         fh.write("@echo off\r\n" if WIN else "#!/bin/sh\n")
     if not WIN:
         os.chmod(os.path.join(fake, "gemini"), 0o755)
-    env = dict(os.environ, HOME=home, USERPROFILE=home, MEM_LANG="en", MEM_PORT=PORT, MEM_NO_UI="1",
+    env = dict(os.environ, HOME=home, USERPROFILE=home, MEM_LANG="en", MEM_PORT=PORT, MEM_NO_UI="1", PYTHONDONTWRITEBYTECODE="1",
                PATH=fake + os.pathsep + os.environ.get("PATH", ""))
     for k in ("MEM_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "MEM_HUB", "PYTHONIOENCODING", "PYTHONUTF8"):
         env.pop(k, None)
@@ -159,6 +159,22 @@ def main():
             except Exception:
                 time.sleep(0.5)
         check("page serves the overview", ok and "acme-api" in body and "photo-app" in body, (r.stdout, r.stderr, body[:400]))
+        if ok:
+            from urllib.parse import urlencode
+            def api(endpoint, **params):
+                url = "http://127.0.0.1:%s/api/%s?%s" % (PORT, endpoint, urlencode(params))
+                with urllib.request.urlopen(url, timeout=5) as res:
+                    return json.load(res)
+
+            work = api("work")["threads"]
+            check("hub shows named cross-agent work", any(len(x["sessions"]) == 3 for x in work))
+            check("review is readable", isinstance(api("audit")["items"], list))
+            rows = api("search", q="Release")["results"]
+            check("search combines memories and sessions", any(r.get("kind") == "session" for r in rows))
+            path = next(r["path"] for r in rows if r.get("stem") == "release")
+            versions = api("memory", path=path)["versions"]
+            diff = api("diff", path=path, left=versions[-1]["id"])["diff"]
+            check("hub shows revision diff", "-v1" in diff and "+v2" in diff)
         r = mem("ui", "--stop")
         down = False
         for _ in range(20):

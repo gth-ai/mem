@@ -21,10 +21,10 @@ import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from memlib import threads, retrieval, history, quality
+from memlib import threads, retrieval, history, quality, exchange, locking
 from functools import lru_cache
 
-RELEASE = "1.4.0"
+RELEASE = "2.0.0"
 VERSION = "4"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
@@ -1528,7 +1528,7 @@ def cmd_history(args):
         item = next((r for r in history.history(HUB, path) if r["id"] == args.version), None)
         if not item:
             raise ValueError(L("Version absente.", "Unknown version."))
-        print(history.compare([item], args.version, None, current, redact))
+        print(history.compare([dict(id="current", text=current), item], "current", args.version, "", redact))
         if args.yes:
             write_memory(path, item["text"], item["title"], "restore", expected=history.digest(current))
             refresh()
@@ -1553,6 +1553,48 @@ def cmd_history(args):
             for item in rows:
                 print(item["id"], time.strftime("%Y-%m-%d %H:%M", time.localtime(item["ts"])), item["reason"])
     return 0
+
+
+def cmd_sync(args):
+    root = project_root(real(args.cwd or os.getcwd()))
+    if root == real(HOME) and not args.allow_global:
+        raise ValueError(L("Dossier personnel, préciser --allow-global.", "Home directory requires --allow-global."))
+    store = memdir_for(root)
+    args.names = [f[:-3] for f in md_files(store)]
+
+    def path_for(key):
+        if key.startswith("m-"):
+            return os.path.join(store, key[2:] + ".md")
+        return str(threads.folder(HUB, root) / (key[2:] + ".json"))
+
+    def read(key):
+        path = path_for(key)
+        if is_link(path) or is_link(os.path.dirname(path)):
+            raise ValueError("Linked file: " + key)
+        if not os.path.exists(path):
+            return None
+        if key.startswith("m-"):
+            return dict(title=ui_memory_meta(path)["title"], text=read_text(path))
+        with open(path, encoding="utf8") as f:
+            data = json.load(f)
+        data.pop("root", None)
+        return data
+
+    def write(key, data):
+        path = path_for(key)
+        if key.startswith("m-"):
+            write_memory(path, data["text"], data["title"], "sync")
+        else:
+            for ref in data["sessions"]:
+                other = threads.linked(work_list(root), ref["id"])
+                if other and other["name"] != data["name"]:
+                    raise ValueError(L("Session liée à un autre fil.", "Session linked to another thread."))
+            atomic_write(path, json.dumps(dict(data, root=root), ensure_ascii=False, indent=2) + "\n", 0o600)
+
+    result = exchange.sync(args, HUB, root, read, write, atomic_write, is_link, redact, L)
+    if args.apply and not result:
+        refresh()
+    return result
 
 
 def cmd_audit(args):
@@ -1600,7 +1642,7 @@ def cmd_add(args):
         return 1
     if not body:
         body = desc
-    if any(SECRET_RE.search(v) for v in (args.title, args.name or "", body, desc)) and not args.force:
+    if any(redact(v) != v for v in (args.title, args.name or "", body, desc)) and not args.force:
         print(L("Refusé : le texte semble contenir un secret (clé, jeton). La mémoire partagée "
               "ne doit contenir aucun secret, seulement où le trouver.", "Refused: the text seems to contain a secret (key, token). The shared memory must hold no secret, only where to find it."))
         return 1
@@ -1701,6 +1743,9 @@ def cmd_thread(args):
 
 def cmd_handoff(args):
     if args.thread:
+        if not args.text and not sys.stdin.isatty():
+            args.text = [sys.stdin.read().strip()] if not any(getattr(args, k) for k in threads.FIELDS) else []
+            args.text = [t for t in args.text if t]
         return cmd_thread(args)
     if args.status or any(getattr(args, key) for key in threads.FIELDS):
         raise ValueError(L("Préciser --thread pour une note structurée.", "Use --thread for a structured checkpoint."))
@@ -1717,7 +1762,7 @@ def cmd_handoff(args):
         for ts, agent, t in notes[:5]:
             print("## %s (%s)\n%s\n" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)), agent, t))
         return 0
-    if SECRET_RE.search(text):
+    if redact(text) != text:
         print(L("Refusé : la note semble contenir un secret.", "Refused: the note seems to contain a secret."))
         return 1
     if CONFIG.get("no_em_dash"):
@@ -1831,7 +1876,8 @@ def cmd_resume(args):
         want = {"antigravity": "agy", "claude-code": "claude"}.get(args.agent, args.agent)
         pool = [s for s in pool if s["agent"] == want]
     if args.id:
-        pool = [s for s in pool if s["id"].startswith(args.id)]
+        exact_ids = [s for s in pool if s["id"] == args.id]
+        pool = exact_ids or [s for s in pool if s["id"].startswith(args.id)]
     if words:
         query = retrieval.Query(" ".join(words), CONFIG, getattr(args, "exact", False))
         pool = [s for score, s in rank_sessions(query, pool)]
@@ -1882,10 +1928,13 @@ def cmd_resume(args):
     if record:
         print(work_summary(record), "\n")
     else:
-        _, prompts, _ = session_events(target, None)
-        if prompts:
-            print(L("Objectif initial", "Initial request") + COLON + redact(one_line(prompts[0][1], 420))
-                  + " [" + target["id"] + "]\n")
+        _, prompts, answers = session_events(target, None)
+        fields = threads.extract(prompts, answers)
+        if fields:
+            print("### " + L("Repères extraits du fil", "Thread highlights") + " [" + target["id"] + "]")
+            for key, text in fields.items():
+                print("- " + L(*threads.FIELDS[key]) + COLON + redact(one_line(text, 420)))
+            print()
     print_digest(target, args.full)
     others = [s for s in everything if s["id"] != target["id"]][:7]
     if others:
@@ -3343,7 +3392,9 @@ def ui_handoffs():
 
 def ui_build():
     try:
-        return "%d" % os.path.getmtime(os.path.realpath(__file__))
+        sources = [MEM_SCRIPT] + glob.glob(os.path.join(CODE_DIR, "bin", "memlib", "*.py"))
+        sources += [os.path.join(UI_DIR, f) for f in ("app.js", "index.html", "app.css", "charts.js")]
+        return RELEASE + "-" + str(max(os.stat(p).st_mtime_ns for p in sources))
     except OSError:
         return "0"
 
@@ -3562,7 +3613,7 @@ def help_text():
 Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien répéter.
 
   mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
-  mem audit               signaler les mémoires à vérifier
+  mem sync <dossier>      partage facultatif par dossier, voir mem sync --help\n  mem audit               signaler les mémoires à vérifier
   mem history <nom>       versions, --diff ID compare
   mem restore <nom> ID    aperçu de la restauration, --yes pour appliquer
   mem thread [nom]        relier les sessions (--link ID) et noter les décisions (--decision)\n  mem resume              reprendre le travail qu'un autre agent a laissé ici (un fil à la fois)
@@ -3580,7 +3631,7 @@ Python 3.9+, bibliothèque standard seulement. Langue : MEM_LANG=fr|en ou `mem i
 Antigravity, Gemini CLI, Grok...), so work moves from one agent to another without repeating anything.
 
   mem                     context of the current folder (memories + latest work by any agent)
-  mem audit               list memory review suggestions
+  mem sync <folder>       optional folder sync, see mem sync --help\n  mem audit               list memory review suggestions
   mem history <name>      versions, --diff ID to compare
   mem restore <name> ID   preview a restore, --yes to apply
   mem thread [name]       link sessions (--link ID) and record decisions (--decision)\n  mem resume              pick up the work another agent left here (one thread at a time)
@@ -3596,7 +3647,7 @@ Memories stay where each agent writes them; the hub (~/.agents/memory) only link
 Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --lang`."""
 
 
-COMMANDS = ("audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
+COMMANDS = ("sync", "audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
             "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "help")
 
 
@@ -3659,6 +3710,16 @@ def main(argv):
     p.add_argument("--thread")
     checkpoints(p)
     p.add_argument("--id", help=L("session liée à la note", "attach to a session"))
+
+    p = common(sub.add_parser("sync", help=L("aperçu de la synchronisation par dossier", "preview shared-folder sync")))
+    p.add_argument("folder", help=L("dossier partagé existant et privé", "existing trusted shared folder"))
+    p.add_argument("--project", required=True, help=L("nom commun aux appareils", "shared project name"))
+    p.add_argument("--only", action="append", default=[], metavar="NAME", help=L("mémoire à inclure", "include named memory"))
+    p.add_argument("--thread", action="append", default=[], metavar="NAME", help=L("fil nommé à inclure", "include named thread"))
+    p.add_argument("--all-memories", action="store_true", help=L("toutes les mémoires de ce projet", "all memories in this project"))
+    p.add_argument("--allow-global", action="store_true", help=L("autoriser la portée globale", "permit global scope"))
+    p.add_argument("--resolve", metavar="local|ID", help=L("résoudre un conflit précis", "resolve one conflict"))
+    p.add_argument("--apply", action="store_true", help=L("appliquer les changements", "apply changes"))
 
     p = common(sub.add_parser("audit", help=L("repérer les mémoires à vérifier", "review memory quality")))
     p.add_argument("--here", action="store_true")
@@ -3725,13 +3786,18 @@ def main(argv):
 
     args = ap.parse_args(argv)
     fn = {
-        "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
+        "sync": cmd_sync, "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
         "thread": cmd_thread, "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
         "add": cmd_add, "handoff": cmd_handoff, "sessions": cmd_sessions, "list": cmd_list,
         "path": cmd_path, "index": cmd_index, "install": cmd_install, "uninstall": cmd_uninstall, "doctor": cmd_doctor,
         "hook": cmd_hook, "mcp": cmd_mcp, "ui": cmd_ui,
     }[args.cmd]
     try:
+        writing = (args.cmd in ("add", "thread", "handoff") or getattr(args, "snapshot", False)
+                   or (args.cmd == "sync" and args.apply) or (args.cmd == "restore" and args.yes))
+        if writing:
+            with locking.writer(HUB):
+                return fn(args)
         return fn(args)
     except (OSError, ValueError) as exc:
         print("mem: " + str(exc), file=sys.stderr)

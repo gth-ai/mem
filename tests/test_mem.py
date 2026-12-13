@@ -178,3 +178,131 @@ class Maintenance(Sandbox):
         results = json.loads(self.mem("audit", "--json", "--here"))
         self.assertEqual({r["kind"] for r in results}, {"conflict", "broken", "duplicate", "stale"})
         self.assertIn("Rust", self.mem("show", "b"))
+
+
+class Sync(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.shared = self.base / "exchange"
+        self.shared.mkdir()
+
+    def sync(self, *args, code=0):
+        return self.mem("sync", self.shared, "--project", "demo", "--only", "rule", *args, code=code)
+
+    def change(self, text):
+        self.mem("add", "Rule", "--desc", text, "--update")
+
+    def test_preview_roundtrip_and_conflicts(self):
+        self.change("v1")
+        self.mem("add", "Private", "--desc", "Not selected")
+        self.assertIn("push", self.sync())
+        self.assertFalse(list(self.shared.iterdir()))
+        self.sync("--apply")
+        self.use("beta")
+        self.assertIn("pull", self.sync("--apply"))
+        self.assertIn("v1", self.mem("show", "rule"))
+        self.assertFalse((self.memories / "private.md").exists())
+        self.change("v2")
+        self.sync("--apply")
+        self.use("alpha")
+        self.sync("--apply")
+        self.assertIn("v2", self.mem("show", "rule"))
+        self.change("v3 alpha")
+        self.use("beta")
+        self.change("v3 beta")
+        self.sync("--apply")
+        self.use("alpha")
+        self.assertIn("conflict", self.sync("--apply", code=2))
+        self.assertIn("v3 alpha", self.mem("show", "rule"))
+        self.sync("--resolve", "local", "--apply")
+        self.use("beta")
+        self.sync("--apply")
+        self.assertIn("v3 alpha", self.mem("show", "rule"))
+        self.assertIn("same", self.sync())
+        self.assertGreaterEqual(len(json.loads(self.mem("history", "rule", "--json"))), 4)
+
+    def test_named_checkpoints_without_transcripts(self):
+        self.session("cc000001", "Build", turns=[("Create app","private-answer")])
+        self.mem("thread", "app", "--goal", "Deliver", "--link", "cc000001", "--next", "QA")
+        args = ["sync", self.shared, "--project", "demo", "--thread", "app", "--apply"]
+        self.mem(*args)
+        payload = next(self.shared.rglob("*.json")).read_text(encoding="utf8")
+        self.assertNotIn("private-answer", payload)
+        self.assertNotIn(str(self.project), payload)
+        self.use("beta")
+        self.mem(*args)
+        self.assertIn("Deliver", self.mem("resume", "--thread", "app"))
+
+    def test_invalid_items(self):
+        self.mem("add", "Rule", "--desc", "sk-" + "a" * 25, "--force")
+        self.sync("--apply", code=1)
+        self.assertFalse(list(self.shared.iterdir()))
+        self.change("clean")
+        self.sync("--apply")
+        f = next(self.shared.rglob("*.json"))
+        f.write_text(f.read_text(encoding="utf8").replace("clean", "corrupt"), encoding="utf8")
+        self.use("beta")
+        self.sync("--apply", code=1)
+        self.assertFalse((self.memories / "rule.md").exists())
+        self.mem("sync", self.shared, "--project", "../bad", "--only", "rule", code=1)
+
+    def test_offline_concurrent_revisions(self):
+        import shutil
+        self.change("Start")
+        self.sync("--apply")
+        original = self.shared
+        self.shared = self.base / "beta-share"
+        shutil.copytree(original, self.shared)
+        self.use("beta")
+        self.sync("--apply")
+        self.change("Beta change")
+        self.sync("--apply")
+        self.use("alpha")
+        mirror, self.shared = self.shared, original
+        self.change("Alpha change")
+        self.sync("--apply")
+        shutil.copytree(mirror, original, dirs_exist_ok=True)
+        self.assertIn("conflict", self.sync("--apply", code=2))
+        self.sync("--resolve", "local", "--apply")
+        self.use("beta")
+        shutil.copytree(original, mirror, dirs_exist_ok=True)
+        self.shared = mirror
+        self.sync("--apply")
+        self.assertIn("Alpha change", self.mem("show", "rule"))
+        self.assertEqual(len(list(mirror.rglob("*.json"))), 4)
+
+
+class Integration(Sandbox):
+    def test_hook_checkpoint_and_mcp_boundary(self):
+        self.session("old12345", "Translate text")
+        self.mem("thread", "demo", "--link", "old1", "--next", "Proofread")
+        self.assertIn("Proofread", self.mem("hook", "codex", "--text"))
+        self.mem("add", "Public", "--desc", "Translate")
+        payload = json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call",
+             "params":{"name":"memoire_chercher","arguments":{"mots":"Translate","sessions":True}}}) + "\n"
+        res = self.mem("mcp", inp=payload)
+        self.assertIn("public.md", res)
+        self.assertNotIn("old12345", res)
+        payload = json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call",
+             "params":{"name":"memoire_reprise","arguments":{"thread":"demo"}}}) + "\n"
+        self.assertIn("Proofread", self.mem("mcp", "--reprise", inp=payload))
+
+    def test_foreign_config_and_legacy_handoff(self):
+        self.mem("handoff", "Old project note")
+        self.session("aaaaa001", "Prototype")
+        self.session("bbbbb002", "Roadmap")
+        self.assertNotIn("Old project note", self.mem("resume", "--id", "aaaa"))
+        self.assertNotIn("Old project note", self.mem("resume"))
+        self.assertIn("Old project note", self.mem("handoff"))
+        self.assertNotIn("Old project note", self.mem("hook", "codex", "--text"))
+
+    def test_automatic_summary_and_parallel_writes(self):
+        text = "Decision: JSON\nNext step: verify the build\nFiles: build.py"
+        self.session("abc00001", "Delivery", turns=[("Deliver the app", text), ("Continue", "Okay")])
+        self.assertIn("verify the build", self.mem("resume"))
+        from concurrent.futures import ThreadPoolExecutor
+        def save(i):
+            self.mem("add", "test-%d" % i, "--desc", "ok")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(save, range(8)))
+        self.assertEqual((self.memories/"MEMORY.md").read_text(encoding="utf8").count("](test-"),8)
