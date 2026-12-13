@@ -45,7 +45,7 @@ def main():
         os.chmod(os.path.join(fake, "gemini"), 0o755)
     env = dict(os.environ, HOME=home, USERPROFILE=home, MEM_LANG="en", MEM_PORT=PORT, MEM_NO_UI="1",
                PATH=fake + os.pathsep + os.environ.get("PATH", ""))
-    for k in ("MEM_HUB", "PYTHONIOENCODING", "PYTHONUTF8"):
+    for k in ("MEM_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "MEM_HUB", "PYTHONIOENCODING", "PYTHONUTF8"):
         env.pop(k, None)
     acme = os.path.join(home, "code", "acme-api")
 
@@ -88,7 +88,9 @@ def main():
         r2 = mem("search", "smoke")
         check("add, then search finds it", r.returncode == 0 and "smoke-check" in r2.stdout, r.stdout + r.stderr + r2.stdout)
 
-        r = mem("handoff", "Smoke handoff: next step is the release", cwd=acme)
+        import uuid
+        r = mem("handoff", "Smoke handoff: next step is the release", "--id",
+                str(uuid.uuid5(uuid.NAMESPACE_URL, "mem-demo-0")), cwd=acme)
         r2 = mem("resume", cwd=acme)
         check("handoff shows up in resume", r.returncode == 0 and "Smoke handoff" in r2.stdout, r.stdout + r.stderr + r2.stdout)
 

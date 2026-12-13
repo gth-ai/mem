@@ -171,10 +171,12 @@ def build():
             write(os.path.join(tmp, "chats", "session-%s.jsonl" % sid), "\n".join(lines) + "\n", end)
 
     env = dict(os.environ, HOME=ROOT, USERPROFILE=ROOT, MEM_LANG=LANG, MEM_PORT=os.environ.get("MEM_PORT", "7799"), MEM_NO_UI="1")
+    env.pop("MEM_HUB", None)
     subprocess.run([sys.executable, MEM, "install", "--lang", LANG, "--name", "Sam"], env=env, check=True,
                    stdout=subprocess.DEVNULL)
     for proj, agent, note in HANDOFFS:
-        subprocess.run([sys.executable, MEM, "handoff", note], cwd=PROJECTS[proj], check=True,
+        idx = next(i for i, row in enumerate(SESSIONS) if row[:2] == (agent, proj))
+        subprocess.run([sys.executable, MEM, "handoff", note, "--id", str(uuid.uuid5(uuid.NAMESPACE_URL, "mem-demo-%d" % idx))], cwd=PROJECTS[proj], check=True,
                        env=dict(env, MEM_AGENT=agent), stdout=subprocess.DEVNULL)
     print("Demo home ready: %s" % ROOT)
 

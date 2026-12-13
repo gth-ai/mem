@@ -1,0 +1,100 @@
+"""Local CLI tests. Each test owns its HOME, project, settings and transcripts."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+CLI = Path(__file__).resolve().parents[1] / "bin" / "mem"
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.use("alpha")
+
+    def use(self, device):
+        self.home = self.base / device
+        self.project = self.home / "project"
+        self.project.mkdir(parents=True, exist_ok=True)
+        self.store = self.home / ".claude/projects" / re.sub("[^a-zA-Z0-9]", "-", str(self.project))
+        self.store.mkdir(parents=True, exist_ok=True)
+        self.hub = self.home / ".agents/memory"
+        self.memories = self.store / "memory"
+
+    def mem(self, *args, code=0, inp="", **env):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("MEM_", "CLAUDE_", "CODEX_"))}
+        e.update(HOME=str(self.home), USERPROFILE=str(self.home), MEM_HUB=str(self.hub),
+                 MEM_LANG="en", MEM_NO_UI="1", MEM_AGENT="test", PYTHONUTF8="1")
+        e.update(env)
+        r = subprocess.run([sys.executable, str(CLI), *map(str, args)], input=inp, cwd=self.project,
+                           capture_output=True, env=e, encoding="utf8", timeout=45)
+        self.assertEqual(r.returncode, code, (args, r.stdout, r.stderr))
+        return r.stdout + r.stderr
+
+    def session(self, sid, title, age=1200, turns=None, agent="claude"):
+        path = self.store / (sid + ".jsonl")
+        rows = []
+        if agent == "codex":
+            path = self.home / ".codex/sessions" / ("rollout-" + sid + ".jsonl")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            rows.append(dict(type="session_meta", payload=dict(id=sid, cwd=str(self.project),
+                        thread_source="user", source="cli")))
+        for ask, answer in (turns or [(title, "Answer " + sid)]):
+            for role, text in (("user", ask), ("assistant", answer)):
+                if agent == "codex":
+                    rows.append(dict(type="response_item", payload=dict(type="message", role=role,
+                                content=[dict(type="input_text" if role == "user" else "output_text", text=text)])))
+                else:
+                    rows.append(dict(type=role, cwd=str(self.project), sessionId=sid,
+                                message=dict(content=[dict(type="text", text=text)])))
+        if agent == "claude":
+            rows.append(dict(type="ai-title", aiTitle=title))
+        path.write_text("".join(json.dumps(r, separators=(",", ":"))+"\n" for r in rows), encoding="utf8")
+        os.utime(path, (time.time() - age,) * 2)
+        return path
+
+
+class Reliability(Sandbox):
+    def test_id_survives_age_and_volume(self):
+        self.session("aaaaaa01", "Budget", 70 * 86400)
+        for i in range(46):
+            self.session("bbb%05d" % i, "News", 50 + i)
+        self.assertIn("Answer aaaaaa01", self.mem("resume", "--id", "aaaaaa01"))
+        self.assertNotIn("Answer aaaaaa01", self.mem("resume", "--id", "aaaaaa01", "--days", "1", code=1))
+        self.assertIn("Ambiguous", self.mem("resume", "--id", "bbb", code=1))
+
+    def test_handoff_isolation(self):
+        self.session("a1111111", "Budget", 100)
+        self.session("b2222222", "Design", 300)
+        self.mem("handoff", "Review mobile mockup", MEM_SESSION_ID="b2222222")
+        self.assertIn("Review mobile mockup", self.mem("resume", "--id", "b222"))
+        for args in [("resume", "--id", "a111"), ("resume",), ("context",), ("hook", "codex", "--text")]:
+            self.assertNotIn("Review mobile mockup", self.mem(*args))
+        self.mem("handoff", "Note from budget", "--id", "a111")
+        self.assertNotIn("Note from budget", self.mem("resume", "--id", "b222"))
+        self.assertIn("Note from budget", self.mem("resume", "--id", "a111"))
+
+    def test_full(self):
+        self.session("abcd", "Plan", turns=[("Ask %d" % i, "Reply %d" % i) for i in range(20)])
+        text = self.mem("resume", "--id", "abcd", "--full")
+        for i in range(20):
+            self.assertIn("Ask %d" % i, text)
+            self.assertIn("Reply %d" % i, text)
+
+    def test_update_index(self):
+        self.mem("add", "Some Title", "--desc", "First")
+        index = self.memories / "MEMORY.md"
+        index.write_text("# Keep\n" + index.read_text(encoding="utf8"), encoding="utf8")
+        self.mem("add", "Title", "--name", "some-title", "--desc", "Updated", "--update")
+        txt = index.read_text(encoding="utf8")
+        self.assertIn("# Keep", txt)
+        self.assertEqual(txt.count("some-title.md"), 1)
+        self.assertIn("[Title](some-title.md): Updated", txt)
+        self.assertNotIn("First", txt)

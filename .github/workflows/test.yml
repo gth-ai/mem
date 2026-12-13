@@ -25,3 +25,4 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/smoke.py
+      - run: python -m unittest discover -s tests -v

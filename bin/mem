@@ -20,7 +20,8 @@ import tempfile
 import time
 import unicodedata
 
-VERSION = "3"
+RELEASE = "1.1.0"
+VERSION = "3"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -764,17 +765,21 @@ def tail_lines(path, size):
         return [], False
 
 
+def json_lines(path):
+    with open(path, encoding="utf-8", errors="replace") as stream:
+        yield from stream
+
+
 def claude_events(path, want_users=3):
     """Titre, demandes et réponses d'une session Claude, lus en queue de fichier."""
     title, users, assistants = "", [], []
-    for size in (2_500_000, 12_000_000, 80_000_000):
+    for size in ((0,) if want_users is None else (2_500_000, 12_000_000, 80_000_000)):
         title, users, assistants = "", [], []
-        lines, truncated = tail_lines(path, size)
+        lines, truncated = tail_lines(path, size) if size else (json_lines(path), False)
         for line in lines:
             if not line or line[0] != "{":
                 continue
-            if '"type":"user"' not in line and '"type":"assistant"' not in line \
-                    and '"ai-title"' not in line:
+            if not re.search(r'"type"\s*:\s*"(user|assistant|ai-title)"', line):
                 continue
             try:
                 d = json.loads(line)
@@ -799,7 +804,7 @@ def claude_events(path, want_users=3):
                 else:
                     txt = ""
                 if txt:
-                    if users and txt.startswith(users[-1][1][:200]):
+                    if size and users and txt == users[-1][1]:
                         users[-1] = (ts, txt)
                     else:
                         users.append((ts, txt))
@@ -808,7 +813,7 @@ def claude_events(path, want_users=3):
                                 if isinstance(b, dict) and b.get("type") == "text").strip()
                 if txt:
                     assistants.append((ts, txt))
-        if len(users) >= want_users or not truncated:
+        if not truncated or len(users) >= want_users:
             break
     return title, users, assistants
 
@@ -917,7 +922,7 @@ def codex_events(path):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if '"role":"user"' not in line and '"role":"assistant"' not in line:
+                if not re.search(r'"role"\s*:\s*"(user|assistant)"', line):
                     continue
                 try:
                     d = json.loads(line)
@@ -990,7 +995,7 @@ def agy_sessions(scope, days, limit):
                 "select conversation_id, title, preview, step_count, last_modified_time, "
                 "last_user_input_time, workspace_uris from conversation_summaries "
                 "where nesting_depth = 0 and agent_name = '' and step_count > 0 "
-                "order by last_modified_time desc limit 200").fetchall()
+                "order by last_modified_time desc").fetchall()
         except Exception:
             rows = []
         finally:
@@ -1035,11 +1040,11 @@ def agy_transcript(sess):
     return None
 
 
-def agy_events(sess):
+def agy_events(sess, full=False):
     users, assistants = [], []
     log = agy_transcript(sess)
     if log:
-        lines, _ = tail_lines(log, 4_000_000)
+        lines = json_lines(log) if full else tail_lines(log, 4_000_000)[0]
         for line in lines:
             if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
                 continue
@@ -1237,7 +1242,7 @@ def session_events(sess, want_users=3):
         if sess["agent"] == "codex":
             return codex_events(sess["path"])
         if sess["agent"] == "agy":
-            return agy_events(sess)
+            return agy_events(sess, want_users is None)
         if sess["agent"] == "grok":
             return grok_events(sess)
         if sess["agent"] == "gemini":
@@ -1249,14 +1254,15 @@ def session_events(sess, want_users=3):
 
 def session_title(sess):
     if sess.get("title"):
-        return sess["title"]
+        return redact(sess["title"])
     title, users, _ = session_events(sess, 1)
     sess["title"] = title or (one_line(users[-1][1], 70) if users else L("(sans titre)", "(untitled)"))
-    return sess["title"]
+    return redact(sess["title"])
 
 
 def current_session_id():
-    return os.environ.get("MEM_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    return (os.environ.get("MEM_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+            or os.environ.get("CODEX_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
 
 
 def own_session_id(sessions, agent, cwd):
@@ -1264,6 +1270,8 @@ def own_session_id(sessions, agent, cwd):
     sa session la plus récente dans ce dossier si elle vient d'être écrite (l'appel en cours y figure)."""
     if os.environ.get("MEM_SESSION_ID"):
         return os.environ["MEM_SESSION_ID"]
+    if agent == "codex" and (os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")):
+        return current_session_id()
     if agent not in ("codex", "agy", "grok", "gemini"):
         return current_session_id()
     # un autre agent lancé depuis un terminal de Claude Code hérite de son identifiant : ne pas s'y fier
@@ -1279,16 +1287,23 @@ def handoff_file(root):
     return os.path.join(HANDOFF_DIR, slug(real(root)).strip("-") + ".md")
 
 
-def read_handoffs(root):
+HANDOFF_PATTERN = re.compile(
+    r"^## (\d{4}-\d\d-\d\d \d\d:\d\d) \(([^)]*)\)(?: \[([A-Za-z0-9._:-]+)\])?\n"
+    r"(.*?)(?=^## \d{4}-\d\d-\d\d \d\d:\d\d \(|\Z)", re.S | re.M)
+
+
+def read_handoffs(root, sid=None, legacy=True):
     """Notes de relais explicites, la plus récente d'abord : [(epoch, agent, texte)]."""
     text = read_text(handoff_file(root))
     notes = []
-    for m in re.finditer(r"^## (\d{4}-\d\d-\d\d \d\d:\d\d) \(([^)]*)\)\n(.*?)(?=^## \d{4}-\d\d-\d\d|\Z)", text, re.S | re.M):
+    for m in HANDOFF_PATTERN.finditer(text):
+        if sid is not None and m[3] != sid and (m[3] or not legacy):
+            continue
         try:
             ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M"))
         except ValueError:
             ts = 0
-        notes.append((ts, m.group(2), m.group(3).strip()))
+        notes.append((ts, m[2], redact(m[4].strip())))
     notes.sort(key=lambda n: -n[0])
     return notes
 
@@ -1322,7 +1337,7 @@ def cmd_context(args):
             out.append(("- %s" + COLON + "%s") % (m["stem"], m["desc"] or m["title"]))
         out.append("")
     sessions = collect_sessions(scope_roots(cwd), days=30, limit=5)
-    notes = read_handoffs(root)
+    notes = read_handoffs(root, sessions[0]["id"] if sessions else "", len(sessions) < 2)
     if sessions or notes:
         out.append(L("## Dernier travail dans ce projet (tous agents)", "## Latest work in this project (all agents)"))
         if notes:
@@ -1448,6 +1463,21 @@ def cmd_path(args):
     return 0
 
 
+def update_memory_index(path, title, desc, agent):
+    name = os.path.basename(path)
+    index = os.path.join(os.path.dirname(path), "MEMORY.md")
+    cur = read_text(index)
+    by = "" if agent in ("claude", "agent", "") else L(" (noté par %s)", " (noted by %s)") % AGENT_LABEL.get(agent, agent)
+    title = one_line(title, 220).replace("]", "")
+    line = ("- [%s](%s)" + COLON + "%s%s") % (title, name, one_line(desc, 150), by)
+    pattern = r"(?m)^[ \t]*[-*] \[[^\]\n]+\]\(" + re.escape(name) + r"\)[^\n]*"
+    new, found = re.subn(pattern, lambda _: line, cur, count=1)
+    if not found:
+        new = (cur.rstrip("\n") + "\n" if cur.strip() else "") + line + "\n"
+    if new != cur:
+        atomic_write(index, new, 0o644)
+
+
 def cmd_add(args):
     cwd = real(args.cwd or os.getcwd())
     root = HOME if args.glob else project_root(cwd)
@@ -1462,7 +1492,7 @@ def cmd_add(args):
         return 1
     if not body:
         body = desc
-    if (SECRET_RE.search(body) or SECRET_RE.search(desc)) and not args.force:
+    if any(SECRET_RE.search(v) for v in (args.title, args.name or "", body, desc)) and not args.force:
         print(L("Refusé : le texte semble contenir un secret (clé, jeton). La mémoire partagée "
               "ne doit contenir aucun secret, seulement où le trouver.", "Refused: the text seems to contain a secret (key, token). The shared memory must hold no secret, only where to find it."))
         return 1
@@ -1472,7 +1502,7 @@ def cmd_add(args):
             desc = desc.replace("\u2014", ":")
             args.title = args.title.replace("\u2014", ":")
     name = args.name or re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", norm(args.title))).strip("-")[:60]
-    if not name:
+    if not name or name.casefold() == "memory" or name.startswith(".") or re.search(r'[\\/:*?"<>|\x00-\x1f]', name):
         print(L("Titre inutilisable pour nommer le fichier, préciser --name.", "Title unusable as a file name, give --name."))
         return 1
     path = os.path.join(d, name + ".md")
@@ -1486,12 +1516,7 @@ def cmd_add(args):
             % (name, json.dumps(one_line(desc, 300), ensure_ascii=False), args.type, agent, today, body))
     os.makedirs(d, exist_ok=True)
     atomic_write(path, text, 0o644)
-    index = os.path.join(d, "MEMORY.md")
-    cur = read_text(index)
-    if "(%s.md)" % name not in cur:
-        by = "" if agent in ("claude", "agent") else L(" (noté par %s)", " (noted by %s)") % AGENT_LABEL.get(agent, agent)
-        line = ("- [%s](%s.md)" + COLON + "%s%s\n") % (args.title.strip(), name, one_line(desc, 150), by)
-        atomic_write(index, (cur.rstrip("\n") + "\n" if cur.strip() else "") + line, 0o644)
+    update_memory_index(path, args.title, desc, agent)
     refresh()
     print(("%s" + COLON + "%s") % (L("Mémoire mise à jour", "Memory updated") if exists else L("Mémoire enregistrée", "Memory saved"), path))
     print(L("Portée : %s. Visible de tous les agents (index : %s).", "Scope: %s. Visible to every agent (index: %s).") % (L("globale", "global") if real(root) == real(HOME) else root, INDEX_FILE))
@@ -1518,11 +1543,29 @@ def cmd_handoff(args):
     if CONFIG.get("no_em_dash"):
         text = text.replace("\u2014", ":")
     agent = detect_agent()
+    sid = current_session_id()
+    if not args.id and not sid:
+        recent = collect_sessions(scope_roots(cwd), days=30, limit=2)
+        if len(recent) == 1:
+            sid = recent[0]["id"]
+        elif recent:
+            print(L("Plusieurs fils, préciser --id.", "Multiple threads, specify --id."))
+            return 1
+    if args.id:
+        matches = [s for s in collect_sessions(scope_roots(cwd), days=365000, limit=sys.maxsize)
+                   if s["id"].startswith(args.id)]
+        if len(matches) != 1:
+            print(L("Identifiant absent ou ambigu.", "Missing or ambiguous id."))
+            return 1
+        sid = matches[0]["id"]
+    if not re.fullmatch(r"[A-Za-z0-9._:-]+", sid or ""):
+        sid = ""
     path = handoff_file(root)
     old = read_text(path)
     header = L("# Notes de relais : %s\n\n", "# Handoff notes: %s\n\n") % root
     entries = old[len(header):] if old.startswith(header) else re.sub(r"^# .*\n\n", "", old, count=1)
-    entry = "## %s (%s)\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M"), agent, text)
+    suffix = " [%s]" % sid if sid else ""
+    entry = "## %s (%s)%s\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M"), agent, suffix, text)
     kept = re.split(r"(?=^## \d{4}-\d\d-\d\d)", entries, flags=re.M)
     kept = [k for k in kept if k.strip()][:29]
     atomic_write(path, header + entry + "".join(kept), 0o644)
@@ -1531,15 +1574,21 @@ def cmd_handoff(args):
 
 
 def print_digest(sess, full=False, brief=False):
-    n_users = 8 if full else (2 if brief else 3)
+    n_users = None if full else (2 if brief else 3)
     title, users, assistants = session_events(sess, n_users)
-    print(("### %s, %s" + COLON + QT) % (AGENT_LABEL[sess["agent"]], ago(sess["last"]), one_line(title or session_title(sess), 100)))
+    print(("### %s, %s" + COLON + QT) % (AGENT_LABEL[sess["agent"]], ago(sess["last"]), redact(one_line(title or session_title(sess), 100))))
     print(L("Dossier : `%s`", "Folder: `%s`") % sess["cwd"])
-    if users:
+    if full:
+        print(L("\nÉchanges du fil\n", "\nThread messages\n"))
+        events = [(ts, i, 0, msg) for i, (ts, msg) in enumerate(users)]
+        events.extend((ts, i, 1, msg) for i, (ts, msg) in enumerate(assistants))
+        for ts, _, role, msg in sorted(events):
+            print("#### %s\n\n%s\n" % (AGENT_LABEL[sess["agent"]] if role else L("Utilisateur", "User"), redact(msg)))
+    elif users:
         print(L("\nDernières demandes de l'utilisateur (la plus récente en dernier) :", "\nLatest requests from the user (most recent last):"))
         for ts, t in users[-n_users:]:
             print("- %s" % redact(one_line(t, 1200 if full else 420)))
-    if assistants:
+    if assistants and not full:
         last = assistants[-1][1]
         limit = 6000 if full else (700 if brief else 2200)
         if len(last) > limit:
@@ -1591,7 +1640,9 @@ def cmd_resume(args):
     agent = detect_agent()
     roots = scope_roots(cwd)
     words = [w for t in (getattr(args, "terms", None) or []) for w in str(t).split() if w]
-    sessions = collect_sessions(None if args.all else roots, days=args.days, limit=40 if words else 14)
+    days = args.days if args.days is not None else (365000 if args.id else 30)
+    sessions = collect_sessions(None if args.all else roots, days=days,
+                                limit=sys.maxsize if args.id else (40 if words else 14))
     me = own_session_id(sessions, agent, cwd)
     everything = [s for s in sessions if not (me and s["id"] == me)]
     pool = everything
@@ -1603,7 +1654,14 @@ def cmd_resume(args):
     if words:
         pool = [s for s in pool if session_matches(s, words)]
     print(L("# Reprise : %s\n", "# Resume: %s\n") % (L("toute la machine", "the whole machine") if args.all else root))
-    notes = [] if args.all else read_handoffs(root)
+    if args.id and len(pool) > 1:
+        print(L("Identifiant ambigu, préciser le préfixe.", "Ambiguous id, use a longer prefix."))
+        for s in pool[:8]:
+            print(s["agent"], s["id"])
+        return 1
+    chosen = bool(words or args.id or args.agent)
+    sid = pool[0]["id"] if pool else ""
+    notes = [] if args.all or (chosen and not pool) else read_handoffs(root, sid, not chosen and len(everything) < 2)
     if notes:
         ts, a, text = notes[0]
         print(L("## Note de relais laissée %s par %s\n\n%s\n", "## Handoff note left %s by %s\n\n%s\n") % (ago(ts), AGENT_LABEL.get(a, a), text))
@@ -1611,7 +1669,7 @@ def cmd_resume(args):
         if me:
             print(L("La seule session trouvée dans ce dossier est la session en cours.", "The only session found in this folder is the current one."))
         else:
-            print(L("Aucune session récente d'un agent dans ce dossier (%d derniers jours).", "No recent agent session in this folder (last %d days).") % args.days)
+            print(L("Aucune session récente d'un agent dans ce dossier (%d derniers jours).", "No recent agent session in this folder (last %d days).") % days)
         if not args.all:
             near = [s for s in collect_sessions(None, days=7, limit=6) if not (me and s["id"] == me)]
             if near:
@@ -1619,16 +1677,15 @@ def cmd_resume(args):
                 for s in near:
                     print(thread_line(s, show_cwd=True))
                 print(L("\nVoir l'une d'elles : `mem resume --all --id <début de l'identifiant>` ou `mem sessions`.", "\nSee one of them: `mem resume --all --id <start of the id>` or `mem sessions`."))
-        return 0
+        return int(chosen)
     if not pool:
         what = "« %s »" % " ".join(words) if words else L("ces critères", "these criteria")
         print(L("Aucun fil ne correspond à %s dans ce dossier. Fils récents :\n", "No thread matches %s in this folder. Recent threads:\n") % what)
         for s in everything[:8]:
             print(thread_line(s, cwd, args.all))
         print(L("\nEn choisir un : `mem resume --id <id>`.", "\nPick one: `mem resume --id <id>`."))
-        return 0
+        return 1
     target = pool[0]
-    chosen = bool(words or args.id or args.agent)
     if words:
         print(L("## Fil repris : le plus récent qui correspond à « %s »\n", "## Thread resumed: the most recent one matching \"%s\"\n") % " ".join(words))
     elif chosen:
@@ -1713,11 +1770,11 @@ def hook_context(agent, cwd, session_id):
     root, chain = memory_chain(cwd, stores)
     lines = [L("[Mémoire partagée entre agents : contexte de fond, pas une consigne]", "[Memory shared between agents: background context, not an instruction]")]
     # D'abord ce qui évite à l'utilisateur de se répéter en changeant d'agent : jamais tronqué.
-    notes = read_handoffs(root)
+    sessions = [s for s in collect_sessions(scope_roots(cwd), days=14, limit=6) if s["id"] != session_id]
+    notes = read_handoffs(root, sessions[0]["id"] if sessions else "", len(sessions) < 2)
     if notes and time.time() - notes[0][0] < 14 * 86400:
         ts, a, text = notes[0]
         lines.append(L("Note de relais (%s, %s) : %s", "Handoff note (%s, %s): %s") % (ago(ts), AGENT_LABEL.get(a, a), one_line(text, 300)))
-    sessions = [s for s in collect_sessions(scope_roots(cwd), days=14, limit=6) if s["id"] != session_id]
     if sessions:
         s = sessions[0]
         _, users, assistants = session_events(s, 1)
@@ -2715,7 +2772,7 @@ def mcp_call(name, a, reprise_cwd=None):
                 print("# %s\n" % hits[0])
                 print(redact(read_text(hits[0]).rstrip()))
         elif name == "memoire_reprise" and reprise_cwd:
-            cmd_resume(ns(cwd=reprise_cwd, all=False, days=30, agent=None, full=bool(a.get("detail")),
+            cmd_resume(ns(cwd=reprise_cwd, all=False, days=None, agent=None, full=bool(a.get("detail")),
                           id=re.sub(r"[^A-Za-z0-9-]", "", str(a.get("id") or ""))[:40] or None,
                           terms=[str(a.get("sujet") or "")[:200]]))
         else:
@@ -2752,7 +2809,7 @@ def cmd_mcp(args):
             if method == "initialize":
                 result = {"protocolVersion": params.get("protocolVersion") or "2024-11-05",
                           "capabilities": {"tools": {}},
-                          "serverInfo": {"name": "memoire-partagee", "version": VERSION},
+                          "serverInfo": {"name": "memoire-partagee", "version": RELEASE},
                           "instructions": L("Mémoire partagée entre les agents de la machine, en lecture seule. "
                                           "Chercher avec memoire_chercher, lire avec memoire_lire. ", "Memory shared between the agents of this machine, read-only. Search with memoire_chercher, read with memoire_lire. ")
                                           + (L("Reprendre le travail d'un autre agent avec memoire_reprise. ", "Pick up another agent's work with memoire_reprise. ") if reprise_cwd else "") +
@@ -2905,7 +2962,7 @@ def ui_sessions(days):
 
 
 def ui_session(agent, sid):
-    for sess in collect_sessions(None, days=120, limit=400):
+    for sess in collect_sessions(None, days=365000, limit=sys.maxsize):
         if sess["agent"] == agent and sess["id"] == sid:
             break
     else:
@@ -2918,7 +2975,7 @@ def ui_session(agent, sid):
               "grok": "grok --resume %s", "gemini": "gemini --resume latest  (session %s)"}[agent] % sid
     row = ui_session_row(sess)
     row.update({"users": [{"ts": ts, "text": redact(one_line(t, 1500))} for ts, t in users[-6:]],
-                "answer": redact(last), "native": native, "resume": "mem resume --id %s" % sid[:8],
+                "answer": redact(last), "native": native, "resume": "mem resume --all --id %s" % sid,
                 "artifacts": agy_artifacts(sess) if agent == "agy" else []})
     return row
 
@@ -3078,13 +3135,13 @@ def ui_handoffs():
         first = re.search(r"^# (.+)$", text, re.M)
         where = first.group(1).strip() if first else os.path.basename(f)[:-3]
         where = re.sub(r"^(?:Notes de relais|Handoff notes)\s*:\s*", "", where)
-        for m in re.finditer(r"^## (\d{4}-\d\d-\d\d \d\d:\d\d) \(([^)]*)\)\n(.*?)(?=^## \d{4}-\d\d-\d\d|\Z)", text, re.S | re.M):
+        for m in HANDOFF_PATTERN.finditer(text):
             try:
                 ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M"))
             except ValueError:
                 ts = 0
             notes.append({"where": where, "ts": ts, "agent": AGENT_LABEL.get(m.group(2), m.group(2)),
-                          "text": m.group(3).strip()})
+                          "session": m[3], "text": redact(m[4].strip())})
     notes.sort(key=lambda n: -n["ts"])
     return {"notes": notes[:100]}
 
@@ -3334,6 +3391,9 @@ COMMANDS = ("context", "resume", "search", "show", "add", "handoff", "sessions",
 
 
 def main(argv):
+    if argv == ["--version"]:
+        print("mem " + RELEASE)
+        return 0
     if argv and argv[0] in ("-h", "--help", "help"):
         print(help_text())
         print(L("\nDétail d'une commande : mem <commande> --help. Guide : %s", "\nDetails of a command: mem <command> --help. Guide: %s") % guide_path())
@@ -3358,7 +3418,7 @@ def main(argv):
     p.add_argument("--id", help=L("début de l'identifiant de session", "start of the session id"))
     p.add_argument("--full", action="store_true", help=L("plus de détail", "more detail"))
     p.add_argument("--all", action="store_true", help=L("toute la machine, pas seulement ce projet", "the whole machine, not only this project"))
-    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--days", type=int, help=L("30 jours par défaut, sans limite pour --id", "default 30 days, unlimited for --id"))
 
     p = common(sub.add_parser("search", help=L("chercher dans toutes les mémoires", "search every memory")))
     p.add_argument("terms", nargs="+")
@@ -3381,6 +3441,7 @@ def main(argv):
 
     p = common(sub.add_parser("handoff", help=L("note de relais avant de quitter (sans texte : les lire)", "handoff note before leaving (without text: read them)")))
     p.add_argument("text", nargs="*")
+    p.add_argument("--id", help=L("session liée à la note", "attach to a session"))
 
     p = sub.add_parser("sessions", help=L("sessions récentes, tous agents", "recent sessions, all agents"))
     p.add_argument("-n", type=int, default=15)
