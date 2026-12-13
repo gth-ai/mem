@@ -21,9 +21,10 @@ import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from memlib import threads
+from memlib import threads, retrieval
+from functools import lru_cache
 
-RELEASE = "1.2.0"
+RELEASE = "1.3.0"
 VERSION = "4"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
@@ -1415,45 +1416,75 @@ def cmd_show(args):
     return 0
 
 
-def cmd_search(args):
-    stores = refresh()
-    if args.here:
-        _, chain = memory_chain(real(args.cwd or os.getcwd()), stores)
-        stores = [s for _, _, s in chain]
-    terms = [norm(t) for t in " ".join(args.terms).split() if t.strip()]
-    if not terms:
-        print(L("Usage : mem search <mots>", "Usage: mem search <words>"))
-        return 1
-    results = []
+@lru_cache(maxsize=256)
+def session_document(agent, sid, path, app, modified, title):
+    # Only user-visible messages. No tool output, no transcript index on disk.
+    s = dict(agent=agent, id=sid, path=path, app=app, last=modified, title=title)
+    name, users, replies = session_events(s, None)
+    name = name or title or (one_line(users[0][1], 80) if users else "")
+    user = "\n".join(text for _, text in users)
+    reply = "\n".join(text for _, text in replies)
+    return (redact(name), redact(user[:48000] + user[48000:][-48000:]),
+            redact(reply[:16000] + reply[16000:][-16000:]))
+
+
+def rank_sessions(query, sessions):
+    ranked = []
+    for s in sessions:
+        title, user, reply = session_document(s["agent"], s["id"], s["path"], s.get("app", ""),
+                                              s["last"], s.get("title", ""))
+        s["title"] = title
+        score = query.score(title, user)
+        if not score and reply:
+            score = query.score(title, user + "\n" + reply) * 0.55
+        if score:
+            ranked.append((score, s))
+    ranked.sort(key=lambda r: (-r[0], -r[1]["last"]))
+    return ranked
+
+
+def ranked_memories(query, stores, context):
+    matches = []
     for s in stores:
         for f in s["files"]:
             m = parse_memory(f)
-            hay = norm(m["text"])
-            head = norm(m["stem"] + " " + m["title"] + " " + m["desc"])
-            if not all(t in hay or t in head for t in terms):
-                continue
-            score = sum(hay.count(t) for t in terms) + 8 * sum(1 for t in terms if t in head)
-            lines = []
-            for line in m["body"].splitlines():
-                nl = norm(line)
-                if any(t in nl for t in terms) and line.strip():
-                    lines.append(one_line(line, 200))
-                if len(lines) >= args.context:
-                    break
-            results.append((score, s["label"], m, lines))
-    results.sort(key=lambda r: -r[0])
-    if not results:
-        print(L("Aucun résultat pour « %s » dans %d dossiers mémoire.", "No result for \"%s\" in %d memory folders.") % (" ".join(args.terms), len(stores)))
+            score = query.score(" ".join([m["stem"], m["title"], m["desc"]]), m["body"])
+            if score:
+                lines = [redact(one_line(line, 200)) for line in m["body"].splitlines()
+                         if line.strip() and any(t in norm(line) for t in query.words)][:context]
+                matches.append((score, s["label"], m, lines))
+    return sorted(matches, key=lambda r: -r[0])
+
+
+def cmd_search(args):
+    stores = refresh()
+    cwd = real(args.cwd or os.getcwd())
+    if args.here:
+        _, chain = memory_chain(cwd, stores)
+        stores = [s for _, _, s in chain]
+    text = " ".join(args.terms).strip()
+    if not text:
+        print(L("Usage : mem search <mots>", "Usage: mem search <words>"))
         return 1
-    print(L("%d résultat(s) pour « %s »\n", "%d result(s) for \"%s\"\n") % (len(results), " ".join(args.terms)))
-    for score, label, m, lines in results[: args.n]:
-        print(("[%s] %s" + COLON + "%s") % (label, m["stem"], m["desc"]))
+    query = retrieval.Query(text, CONFIG, getattr(args, "exact", False))
+    results = ranked_memories(query, stores, args.context)
+    conversations = []
+    if getattr(args, "sessions", False):
+        conversations = rank_sessions(query, collect_sessions(scope_roots(cwd) if args.here else None,
+                                                                args.days, sys.maxsize))
+    if not results and not conversations:
+        print(L("Aucun résultat pour « %s ».", 'No result for "%s".') % text)
+        return 1
+    print(L("%d résultat(s) pour « %s »\n", '%d result(s) for "%s"\n') % (len(results) + len(conversations), text))
+    for score, label, m, lines in results[:args.n]:
+        print(redact(("[%s] %s" + COLON + "%s") % (label, m["stem"], m["desc"])))
         print("    %s" % m["path"])
         for line in lines:
             print("    > %s" % line)
-        print("")
-    if len(results) > args.n:
-        print(L("(%d autres, augmenter avec -n)", "(%d more, raise with -n)") % (len(results) - args.n))
+    if conversations:
+        print("\n## " + L("Conversations", "Conversations"))
+        for score, sess in conversations[:args.n]:
+            print(thread_line(sess, cwd, not args.here))
     return 0
 
 
@@ -1694,13 +1725,6 @@ def print_digest(sess, full=False, brief=False):
         print(L("Transcription complète : `%s` (reprise native, depuis ce dossier : `gemini --resume latest`)", "Full transcript: `%s` (native resume, from this folder: `gemini --resume latest`)") % sess["path"])
 
 
-def session_matches(sess, words):
-    """Vrai si le titre ou les demandes de l'utilisateur dans cette session contiennent tous les mots."""
-    title, users, _ = session_events(sess, 8)
-    hay = norm(" ".join([title or "", session_title(sess)] + [t for _, t in users]))
-    return all(norm(w) in hay for w in words)
-
-
 def thread_line(s, cwd=None, show_cwd=False):
     where = "  `%s`" % s["cwd"] if show_cwd or (cwd and real(s["cwd"]) != real(cwd)) else ""
     return ("- %s · %s · " + QT + " · id %s%s") % (ago(s["last"]), AGENT_LABEL[s["agent"]],
@@ -1724,7 +1748,7 @@ def cmd_resume(args):
         raise ValueError(L("Fil introuvable ou critères incompatibles.", "Missing thread or conflicting filters."))
     days = args.days if args.days is not None else (365000 if args.id or name else 30)
     sessions = collect_sessions(None if args.all else roots, days=days,
-                                limit=sys.maxsize if args.id or name else (40 if words else 14))
+                                limit=sys.maxsize if args.id or name or words else 14)
     me = own_session_id(sessions, agent, cwd)
     everything = [s for s in sessions if not (me and s["id"] == me)]
     pool = everything
@@ -1737,7 +1761,8 @@ def cmd_resume(args):
     if args.id:
         pool = [s for s in pool if s["id"].startswith(args.id)]
     if words:
-        pool = [s for s in pool if session_matches(s, words)]
+        query = retrieval.Query(" ".join(words), CONFIG, getattr(args, "exact", False))
+        pool = [s for score, s in rank_sessions(query, pool)]
     print(L("# Reprise : %s\n", "# Resume: %s\n") % (L("toute la machine", "the whole machine") if args.all else root))
     if args.id and len(pool) > 1:
         print(L("Identifiant ambigu, préciser le préfixe.", "Ambiguous id, use a longer prefix."))
@@ -1776,7 +1801,7 @@ def cmd_resume(args):
         return 1
     target = pool[0]
     if words:
-        print(L("## Fil repris : le plus récent qui correspond à « %s »\n", "## Thread resumed: the most recent one matching \"%s\"\n") % " ".join(words))
+        print(L("## Fil repris : le plus pertinent pour « %s »\n", "## Thread resumed: the best match for \"%s\"\n") % " ".join(words))
     elif chosen:
         print(L("## Fil repris\n", "## Thread resumed\n"))
     else:
@@ -2815,7 +2840,7 @@ def mcp_tools():
                           "Searches the memory shared by every agent on the machine (decisions, preferences, "
                           "access, status of %s projects). Use it before assuming or asking again." % user_of()),
          "inputSchema": {"type": "object", "properties": {
-             "mots": {"type": "string", "description": L("Mots à chercher, dans une seule chaîne séparés par des espaces (tous doivent figurer)", "Words to search, in one string separated by spaces (all must appear)")},
+             "mots": {"type": "string", "description": L("Mots à chercher, dans une seule chaîne séparés par des espaces", "Words to search, in one string separated by spaces")},
              "max": {"type": "integer", "description": L("Nombre de résultats (10 par défaut)", "Number of results (10 by default)")}}, "required": ["mots"]}},
         {"name": "memoire_lire",
          "description": L("Lit une mémoire en entier, par son nom (donné par memoire_chercher).", "Reads a whole memory, by its name (given by memoire_chercher)."),
@@ -3028,25 +3053,19 @@ def ui_memory(path):
 
 
 def ui_search(q):
-    terms = [norm(t) for t in q.split() if t.strip()]
-    if not terms:
+    if not q.strip():
         return {"q": q, "results": []}
+    query = retrieval.Query(q[:300], CONFIG)
     results = []
-    for s in ui_stores():
-        for f in s["files"]:
-            m = parse_memory(f)
-            hay = norm(m["text"])
-            head = norm(m["stem"] + " " + m["title"] + " " + m["desc"])
-            if not all(t in hay or t in head for t in terms):
-                continue
-            score = sum(5 for t in terms if t in head) + sum(min(hay.count(t), 8) for t in terms)
-            lines = [l.strip() for l in m["body"].splitlines() if l.strip() and any(t in norm(l) for t in terms)]
-            meta = ui_memory_meta(f)
-            plain = lambda l: re.sub(r"^\s*(?:[-*+]|\d+[.)]|>|#+)\s+", "", l).replace("**", "").replace("`", "")
-            meta.update({"store": s["label"], "score": score, "excerpt": [one_line(plain(l), 220) for l in lines[:2]]})
-            results.append(meta)
-    results.sort(key=lambda r: (-r["score"], -r["mtime"]))
-    return {"q": q, "results": results[:60]}
+    for score, label, m, lines in ranked_memories(query, ui_stores(), 2)[:60]:
+        meta = ui_memory_meta(m["path"])
+        meta.update({"store": label, "score": score, "excerpt": lines})
+        results.append(meta)
+    sessions = rank_sessions(query, collect_sessions(None, 30, sys.maxsize))
+    for score, s in sessions[:30]:
+        results.append(dict(ui_session_row(s), kind="session", score=score))
+    results.sort(key=lambda r: -r["score"])
+    return {"q": q, "results": results}
 
 
 def ui_session_row(sess):
@@ -3516,9 +3535,10 @@ def main(argv):
     common(sub.add_parser("context", help=L("contexte du dossier courant", "context of the current folder")))
 
     p = common(sub.add_parser("resume", help=L("reprendre le travail d'un autre agent", "pick up another agent's work")))
-    p.add_argument("terms", nargs="*", help=L("mots du sujet : reprend le fil le plus récent qui les contient tous", "topic words: resumes the most recent thread containing all of them"))
+    p.add_argument("terms", nargs="*", help=L("mots du sujet par pertinence", "topic words by relevance"))
     p.add_argument("--agent", help=L("claude, codex, agy, grok ou gemini", "claude, codex, agy, grok or gemini"))
     p.add_argument("--id", help=L("début de l'identifiant de session", "start of the session id"))
+    p.add_argument("--exact", action="store_true", help=L("exiger chaque terme", "require every term"))
     p.add_argument("--thread", help=L("fil nommé du projet", "named project thread"))
     p.add_argument("--full", action="store_true", help=L("tous les messages disponibles du fil choisi", "all available messages of the selected session"))
     p.add_argument("--all", action="store_true", help=L("toute la machine, pas seulement ce projet", "the whole machine, not only this project"))
@@ -3526,6 +3546,9 @@ def main(argv):
 
     p = common(sub.add_parser("search", help=L("chercher dans toutes les mémoires", "search every memory")))
     p.add_argument("terms", nargs="+")
+    p.add_argument("--exact", action="store_true", help=L("exiger chaque terme", "require every term"))
+    p.add_argument("--sessions", action="store_true", help=L("inclure les conversations", "include conversations"))
+    p.add_argument("--days", type=int, default=30, help=L("période des conversations", "conversation window"))
     p.add_argument("--here", action="store_true", help=L("seulement le projet courant et ses parents", "only the current project and its parents"))
     p.add_argument("-n", type=int, default=10)
     p.add_argument("--context", type=int, default=3, help=L("lignes d'extrait par résultat", "excerpt lines per result"))

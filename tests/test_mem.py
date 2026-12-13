@@ -124,3 +124,28 @@ class Work(Sandbox):
         self.mem("thread", "offline", "--goal", "Record an idea", "--next", "Sketch")
         self.assertIn("Sketch", self.mem("resume", "--thread", "offline"))
         self.mem("resume", "--thread", "missing", code=1)
+
+
+class Retrieval(Sandbox):
+    def test_concepts_and_joint_results(self):
+        self.session("aaa11111", "Mémoires Markdown partagées entre agents", 400,
+                     [("Créons un outil pour créer mem, passer de Claude vers Codex", "Answer aaa11111")])
+        self.session("bbb22222", "Other", 100)
+        self.mem("add", "mem", "--desc", "Créer une mémoire commune")
+        for q in ["création de mem", "mémoire partagée", "projet pour passer de Claude à Codex", "shared memories"]:
+            self.assertIn("Answer aaa11111", self.mem("resume", q))
+        text = self.mem("search", "création de mem", "--sessions", "--here")
+        self.assertIn("aaa11111", text)
+        self.assertIn("mem.md", text)
+        self.assertNotIn("Answer", text)
+        self.mem("search", "shared memories", "--exact", code=1)
+        self.mem("search", "typhoon", code=1)
+
+    def test_local_vectors_and_custom_aliases(self):
+        self.mem("add", "Catalog", "--desc", "aubergine")
+        vec = self.home / "local.vec"
+        vec.write_text("3 2\neggplant 1 0\naubergine 0.99 0.01\npiano 0 1\n", encoding="utf8")
+        (self.hub / "config.json").write_text(json.dumps(dict(vectors=str(vec), synonyms=["catalog listings"])),encoding="utf8")
+        self.assertIn("catalog.md", self.mem("search", "eggplant"))
+        self.assertIn("catalog.md", self.mem("search", "listings"))
+        self.mem("search", "piano", code=1)

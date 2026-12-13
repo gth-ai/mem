@@ -206,7 +206,7 @@ function renderList() {
   if (state.query) {
     items = state.results || [];
     title = t(t("Recherche : « ", "Search: “") + state.query + " »", "Search: “" + state.query + "”");
-    sub = state.results ? plural(items.length, t("résultat", "result"), t("résultats", "results")) + t(" dans toutes les mémoires", " in all memories") : t("recherche en cours", "searching");
+    sub = state.results ? plural(items.length, t("résultat", "result"), t("résultats", "results")) + t(" · conversations sur 30 jours", " · conversations over 30 days") : t("recherche en cours", "searching");
   } else if (state.store === "tous") {
     items = allMemories(); title = t("Toutes les mémoires", "All memories"); sub = t("les plus récemment modifiées d'abord", "most recently modified first");
   } else {
@@ -216,8 +216,21 @@ function renderList() {
     sub = s ? tilde(s.dir) : ""; withStore = false;
   }
   box.append(h("div", { class: "listhead" }, h("strong", { text: title }), h("span", { text: sub })));
-  if (!items.length) box.append(h("div", { class: "empty", text: state.query ? t("Aucune mémoire ne contient ces mots.", "No memory contains these words.") : t("Aucune mémoire ici.", "No memory here.") }));
-  for (const m of items) box.append(memoryItem(m, withStore));
+  if (!items.length) box.append(h("div", { class: "empty", text: state.query ? t("Aucun résultat.", "No results.") : t("Aucune mémoire ici.", "No memory here.") }));
+  for (const m of items) {
+    if (m.kind === "session") {
+      box.append(h("button", { class: "item", type: "button", onclick: () => {
+        state.mem = null;
+        document.body.classList.add("reading");
+        const detail = h("div", { class: "inner detail" });
+        $("#reader").replaceChildren(h("button", { class: "ghost back", type: "button", onclick: closeReader },
+          t("Retour", "Back")), detail);
+        fillSession(m, detail);
+      } }, h("span", { class: "t", text: m.title }), h("span", { class: "d", text: tilde(m.cwd) }),
+      h("span", { class: "meta" }, h("span", { class: "chip", text: t("Conversation", "Conversation") }),
+      h("span", { class: "chip agent " + m.agent, text: m.label }), ago(m.last))));
+    } else box.append(memoryItem(m, withStore));
+  }
 }
 
 function readerWelcome() {
