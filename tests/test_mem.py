@@ -98,3 +98,29 @@ class Reliability(Sandbox):
         self.assertEqual(txt.count("some-title.md"), 1)
         self.assertIn("[Title](some-title.md): Updated", txt)
         self.assertNotIn("First", txt)
+
+
+class Work(Sandbox):
+    def test_cross_agent_thread_and_source(self):
+        self.session("cc111111", "Begin the app", 400)
+        self.session("dd222222", "Continue the app", 300, agent="codex")
+        self.session("ee333333", "Something else", 100)
+        self.mem("thread", "app", "--link", "cc11", "--goal", "Ship app", "--decision", "Keep Python")
+        self.mem("handoff", "--thread", "app", "--id", "dd22", "--done", "Tested",
+                 "--files", "app.py", "--next", "CI checks", "--status", "waiting")
+        text = self.mem("resume", "--thread", "app")
+        for expected in ("Ship app", "Keep Python", "cc111111", "dd222222", "Waiting", "CI checks", "app.py", "Tested"):
+            self.assertIn(expected, text)
+        self.assertNotIn("Answer ee333333", text)
+        self.assertIn("Keep Python", self.mem("resume", "--id", "dd22"))
+        self.assertNotIn("Keep Python", self.mem("resume", "--id", "ee33"))
+        self.mem("thread", "another", "--link", "cc11", code=1)
+        self.mem("thread", "app", "--status", "done", "--next", "-")
+        self.assertNotIn("CI checks", self.mem("resume", "--thread", "app"))
+        self.assertIn("Done", self.mem("thread"))
+        self.mem("thread", "app", "--goal", "sk-" + "z" * 25, code=1)
+
+    def test_resume_without_transcript(self):
+        self.mem("thread", "offline", "--goal", "Record an idea", "--next", "Sketch")
+        self.assertIn("Sketch", self.mem("resume", "--thread", "offline"))
+        self.mem("resume", "--thread", "missing", code=1)

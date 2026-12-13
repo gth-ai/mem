@@ -20,8 +20,11 @@ import tempfile
 import time
 import unicodedata
 
-RELEASE = "1.1.0"
-VERSION = "3"  # version of the managed instructions
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from memlib import threads
+
+RELEASE = "1.2.0"
+VERSION = "4"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -1523,7 +1526,81 @@ def cmd_add(args):
     return 0
 
 
+def checkpoints(p):
+    for field, labels in threads.FIELDS.items():
+        p.add_argument("--" + field, help=L(*labels))
+    p.add_argument("--status", choices=list(threads.STATUS))
+
+
+def work_list(root=None):
+    return sorted(threads.records(HUB, root), key=lambda r: -r["updates"][-1]["ts"])
+
+
+def work_summary(data, compact=False):
+    timeline = " → ".join(AGENT_LABEL.get(s["agent"], s["agent"]) + " " + s["id"][:8] for s in data["sessions"])
+    head = "%s · %s" % (data["name"], L(*threads.STATUS[data["status"]]))
+    rows = threads.summary(data)
+    out = [head if compact else "## " + head]
+    if timeline and not compact:
+        out.append(timeline)
+    for key in (("goal", "doing", "next", "blocker") if compact else threads.FIELDS):
+        for entry in rows.get(key, [])[-1 if compact else -10:]:
+            src = (entry["source"] or entry["agent"])
+            out.append("- %s%s%s [%s]" % (L(*threads.FIELDS[key]), COLON, one_line(entry["value"], 140 if compact else 600), src))
+    return redact("\n".join(out))
+
+
+def cmd_thread(args):
+    cwd = real(args.cwd or os.getcwd())
+    root = project_root(cwd)
+    name = args.thread
+    fields = {key: no_dash(getattr(args, key)).strip() for key in threads.FIELDS if getattr(args, key, None)}
+    if getattr(args, "text", None):
+        fields["note"] = no_dash(" ".join(args.text))
+    prefixes = list(getattr(args, "link", []))
+    if getattr(args, "id", None):
+        prefixes.append(args.id)
+    if not fields and not prefixes and not args.status:
+        items = [r for r in work_list(root) if not name or name == r["name"]]
+        if name and not items:
+            raise ValueError(L("Fil introuvable.", "Thread not found."))
+        for item in items:
+            print(work_summary(item))
+        if not items:
+            print(L("Aucun fil nommé. Créer avec mem thread nom --goal ...", "No named threads. Create one with mem thread name --goal ..."))
+        return 0
+    if not name:
+        raise ValueError(L("Préciser le nom du fil.", "Specify a thread name."))
+    if any(redact(v) != v for v in [name, *fields.values()]):
+        raise ValueError(L("Secret potentiel, note refusée.", "Possible secret, refused checkpoint."))
+    refs = []
+    sessions = collect_sessions(scope_roots(cwd), days=365000, limit=sys.maxsize) if prefixes or current_session_id() else []
+    if not prefixes and any(s["id"] == current_session_id() for s in sessions):
+        prefixes.append(current_session_id())
+    for prefix in prefixes:
+        matches = [s for s in sessions if s["id"].startswith(prefix)]
+        if not prefix or len(matches) != 1:
+            raise ValueError(L("Session introuvable ou ambiguë.", "Missing or ambiguous session."))
+        s = matches[0]
+        refs.append(dict(s, title=one_line(session_title(s), 120)))
+    source = refs[-1]["id"] if refs else ""
+    if refs and not any(x["name"] == name for x in work_list(root)) and "goal" not in fields:
+        _, users, _ = session_events(refs[0], None)
+        fields["goal"] = redact(one_line(users[0][1] if users else refs[0]["title"], 500))
+        if len(refs) > 1:
+            # The initial goal belongs to the first conversation.
+            threads.update(HUB, root, name, refs, {"goal": fields.pop("goal")}, None, detect_agent(),
+                           refs[0]["id"], atomic_write, L)
+    data = threads.update(HUB, root, name, refs, fields, args.status, detect_agent(), source, atomic_write, L)
+    print(work_summary(data))
+    return 0
+
+
 def cmd_handoff(args):
+    if args.thread:
+        return cmd_thread(args)
+    if args.status or any(getattr(args, key) for key in threads.FIELDS):
+        raise ValueError(L("Préciser --thread pour une note structurée.", "Use --thread for a structured checkpoint."))
     cwd = real(args.cwd or os.getcwd())
     root = project_root(cwd)
     text = " ".join(args.text).strip() if args.text else ""
@@ -1640,12 +1717,20 @@ def cmd_resume(args):
     agent = detect_agent()
     roots = scope_roots(cwd)
     words = [w for t in (getattr(args, "terms", None) or []) for w in str(t).split() if w]
-    days = args.days if args.days is not None else (365000 if args.id else 30)
+    name = getattr(args, "thread", None)
+    work = work_list(root) if not args.all else []
+    record = next((r for r in work if r["name"] == name), None)
+    if name and (not record or words or args.all or args.id):
+        raise ValueError(L("Fil introuvable ou critères incompatibles.", "Missing thread or conflicting filters."))
+    days = args.days if args.days is not None else (365000 if args.id or name else 30)
     sessions = collect_sessions(None if args.all else roots, days=days,
-                                limit=sys.maxsize if args.id else (40 if words else 14))
+                                limit=sys.maxsize if args.id or name else (40 if words else 14))
     me = own_session_id(sessions, agent, cwd)
     everything = [s for s in sessions if not (me and s["id"] == me)]
     pool = everything
+    if record:
+        ids = {s["id"] for s in record["sessions"]}
+        pool = [s for s in pool if s["id"] in ids]
     if args.agent:
         want = {"antigravity": "agy", "claude-code": "claude"}.get(args.agent, args.agent)
         pool = [s for s in pool if s["agent"] == want]
@@ -1659,7 +1744,11 @@ def cmd_resume(args):
         for s in pool[:8]:
             print(s["agent"], s["id"])
         return 1
-    chosen = bool(words or args.id or args.agent)
+    if record and not pool:
+        print(work_summary(record))
+        print(L("Aucune transcription disponible pour ces critères.", "No transcript available for these filters."))
+        return 0
+    chosen = bool(words or args.id or args.agent or name)
     sid = pool[0]["id"] if pool else ""
     notes = [] if args.all or (chosen and not pool) else read_handoffs(root, sid, not chosen and len(everything) < 2)
     if notes:
@@ -1692,6 +1781,14 @@ def cmd_resume(args):
         print(L("## Fil repris\n", "## Thread resumed\n"))
     else:
         print(L("## Fil repris : le plus récent de ce dossier\n", "## Thread resumed: the most recent in this folder\n"))
+    record = record or threads.linked(work, target["id"])
+    if record:
+        print(work_summary(record), "\n")
+    else:
+        _, prompts, _ = session_events(target, None)
+        if prompts:
+            print(L("Objectif initial", "Initial request") + COLON + redact(one_line(prompts[0][1], 420))
+                  + " [" + target["id"] + "]\n")
     print_digest(target, args.full)
     others = [s for s in everything if s["id"] != target["id"]][:7]
     if others:
@@ -1777,6 +1874,9 @@ def hook_context(agent, cwd, session_id):
         lines.append(L("Note de relais (%s, %s) : %s", "Handoff note (%s, %s): %s") % (ago(ts), AGENT_LABEL.get(a, a), one_line(text, 300)))
     if sessions:
         s = sessions[0]
+        record = threads.linked(work_list(root), s["id"])
+        if record:
+            lines.append(work_summary(record, compact=True)[:550])
         _, users, assistants = session_events(s, 1)
         last = (L(" Dernière demande : « %s ».", " Latest request: \"%s\".") % redact(one_line(users[-1][1], 220))) if users else ""
         if assistants:
@@ -1886,6 +1986,7 @@ Tous les agents de cette machine (Claude Code, Codex, Antigravity, Gemini, etc.)
 - **Reprise** : si {u} arrive d'un autre agent, ou dit « continue », « on en était où », « reprends », lancer `mem resume` puis poursuivre directement, sans lui redemander le contexte. Un dossier contient souvent plusieurs fils (des sessions sur des tâches différentes) : `mem resume` n'en détaille qu'un, le plus récent, et liste les autres par titre ; si la demande vise un autre fil, `mem resume <mots du sujet>` ou `mem resume --id <id>`. Ne jamais charger tous les fils d'un dossier.
 - **Chercher** : `mem search <mots>` couvre toutes les mémoires de tous les projets ; `mem show <nom>` en lit une.
 - **Mémoriser** un fait durable (décision, préférence, piège, accès, état d'un projet) : `mem add "<titre>" --desc "<résumé en une ligne>" --body "<détail>"` (ajouter `--global` s'il vaut pour tous les projets). Jamais de secret, seulement où le trouver.
+- Pour poursuivre un même travail sur plusieurs agents, utiliser `mem thread <nom> --link <id> --goal "..."` puis `mem handoff --thread <nom> --id <id> --done "..." --next "..."`. Reprendre par `mem resume --thread <nom>`. Ne lier que les sessions qui concernent ce travail.
 - **Avant de quitter un travail inachevé** : `mem handoff "<état, prochaine étape, points bloquants>"`.
 - Claude Code : la mémoire automatique native écrit déjà dans cette mémoire partagée, continuer à l'utiliser telle quelle.
 - **Montrer le hub à {u}** : `mem ui` l'ouvre dans son navigateur (mémoires, activité des agents, réseau, branchements).
@@ -1901,6 +2002,7 @@ Every agent on this machine (Claude Code, Codex, Antigravity, Gemini, etc.) shar
 - **Resuming**: if {u} comes from another agent, or says "continue", "where were we", "pick up", run `mem resume` and carry on directly, without asking for the context again. A folder often holds several threads (sessions on different tasks): `mem resume` details only one, the most recent, and lists the others by title; if the request is about another thread, `mem resume <topic words>` or `mem resume --id <id>`. Never load every thread of a folder.
 - **Search**: `mem search <words>` covers every memory of every project; `mem show <name>` reads one.
 - **Remember** a durable fact (decision, preference, pitfall, access, project status): `mem add "<title>" --desc "<one-line summary>" --body "<details>"` (add `--global` if it applies to every project). Never a secret, only where to find it.
+- For work across agents use `mem thread <name> --link <id> --goal "..."` then `mem handoff --thread <name> --id <id> --done "..." --next "..."`. Resume with `mem resume --thread <name>`. Only link relevant sessions.
 - **Before leaving unfinished work**: `mem handoff "<state, next step, blockers>"`.
 - Claude Code: its native auto-memory already writes into this shared memory; keep using it as is.
 - **Show the hub to {u}**: `mem ui` opens it in the browser (memories, agent activity, network, connections).
@@ -2740,6 +2842,7 @@ def mcp_resume_tool():
                                                          "l'utilisateur en vise un précis (sinon : le plus récent)",
                                                          "Topic words, if the folder holds several threads and the user means a specific one (otherwise: the most recent)")},
             "id": {"type": "string", "description": L("Début de l'identifiant d'un fil listé par un appel précédent", "Start of the id of a thread listed by a previous call")},
+            "thread": {"type": "string", "description": L("Fil nommé dans ce projet", "Named thread in this project")},
             "detail": {"type": "boolean", "description": L("Vrai pour plus de détail (faux par défaut)", "True for more detail (false by default)")}}},
     }
 
@@ -2772,12 +2875,12 @@ def mcp_call(name, a, reprise_cwd=None):
                 print("# %s\n" % hits[0])
                 print(redact(read_text(hits[0]).rstrip()))
         elif name == "memoire_reprise" and reprise_cwd:
-            cmd_resume(ns(cwd=reprise_cwd, all=False, days=None, agent=None, full=bool(a.get("detail")),
+            cmd_resume(ns(cwd=reprise_cwd, all=False, days=None, agent=None, thread=a.get("thread"), full=bool(a.get("detail")),
                           id=re.sub(r"[^A-Za-z0-9-]", "", str(a.get("id") or ""))[:40] or None,
                           terms=[str(a.get("sujet") or "")[:200]]))
         else:
             raise KeyError(name)
-    return redact(buf.getvalue().strip()) or "(rien)"
+    return redact(buf.getvalue().strip())[:32000] or "(rien)"
 
 
 def cmd_mcp(args):
@@ -3358,7 +3461,7 @@ def help_text():
 Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien répéter.
 
   mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
-  mem resume              reprendre le travail qu'un autre agent a laissé ici (un fil à la fois)
+  mem thread [nom]        relier les sessions (--link ID) et noter les décisions (--decision)\n  mem resume              reprendre le travail qu'un autre agent a laissé ici (un fil à la fois)
   mem search <mots>       chercher dans toutes les mémoires de tous les projets
   mem show <nom>          lire une mémoire
   mem add "<titre>" ...   mémoriser un fait durable
@@ -3373,7 +3476,7 @@ Python 3.9+, bibliothèque standard seulement. Langue : MEM_LANG=fr|en ou `mem i
 Antigravity, Gemini CLI, Grok...), so work moves from one agent to another without repeating anything.
 
   mem                     context of the current folder (memories + latest work by any agent)
-  mem resume              pick up the work another agent left here (one thread at a time)
+  mem thread [name]       link sessions (--link ID) and record decisions (--decision)\n  mem resume              pick up the work another agent left here (one thread at a time)
   mem search <words>      search every memory of every project
   mem show <name>         read a memory
   mem add "<title>" ...   save a durable fact
@@ -3386,7 +3489,7 @@ Memories stay where each agent writes them; the hub (~/.agents/memory) only link
 Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --lang`."""
 
 
-COMMANDS = ("context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
+COMMANDS = ("thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
             "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "help")
 
 
@@ -3416,7 +3519,8 @@ def main(argv):
     p.add_argument("terms", nargs="*", help=L("mots du sujet : reprend le fil le plus récent qui les contient tous", "topic words: resumes the most recent thread containing all of them"))
     p.add_argument("--agent", help=L("claude, codex, agy, grok ou gemini", "claude, codex, agy, grok or gemini"))
     p.add_argument("--id", help=L("début de l'identifiant de session", "start of the session id"))
-    p.add_argument("--full", action="store_true", help=L("plus de détail", "more detail"))
+    p.add_argument("--thread", help=L("fil nommé du projet", "named project thread"))
+    p.add_argument("--full", action="store_true", help=L("tous les messages disponibles du fil choisi", "all available messages of the selected session"))
     p.add_argument("--all", action="store_true", help=L("toute la machine, pas seulement ce projet", "the whole machine, not only this project"))
     p.add_argument("--days", type=int, help=L("30 jours par défaut, sans limite pour --id", "default 30 days, unlimited for --id"))
 
@@ -3441,7 +3545,14 @@ def main(argv):
 
     p = common(sub.add_parser("handoff", help=L("note de relais avant de quitter (sans texte : les lire)", "handoff note before leaving (without text: read them)")))
     p.add_argument("text", nargs="*")
+    p.add_argument("--thread")
+    checkpoints(p)
     p.add_argument("--id", help=L("session liée à la note", "attach to a session"))
+
+    p = common(sub.add_parser("thread", help=L("relier des sessions et noter les décisions", "link sessions and record decisions")))
+    p.add_argument("thread", nargs="?")
+    p.add_argument("--link", action="append", default=[], metavar="ID")
+    checkpoints(p)
 
     p = sub.add_parser("sessions", help=L("sessions récentes, tous agents", "recent sessions, all agents"))
     p.add_argument("-n", type=int, default=15)
@@ -3486,12 +3597,16 @@ def main(argv):
 
     args = ap.parse_args(argv)
     fn = {
-        "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
+        "thread": cmd_thread, "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
         "add": cmd_add, "handoff": cmd_handoff, "sessions": cmd_sessions, "list": cmd_list,
         "path": cmd_path, "index": cmd_index, "install": cmd_install, "uninstall": cmd_uninstall, "doctor": cmd_doctor,
         "hook": cmd_hook, "mcp": cmd_mcp, "ui": cmd_ui,
     }[args.cmd]
-    return fn(args)
+    try:
+        return fn(args)
+    except (OSError, ValueError) as exc:
+        print("mem: " + str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
