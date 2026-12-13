@@ -8,10 +8,13 @@ from .retrieval import normalize, tokens
 
 
 def assertions(body):
+    body = re.sub(r"(?ms)^\x60\x60\x60.*?^\x60\x60\x60[ \t]*$", "", body)
     for line in normalize(body).splitlines():
         line = line.strip(" -#*\t.")
         pair = re.fullmatch(r"([\w][\w ._-]{0,56}?)(?:\s*[:=]\s*| (?:est|is|are|sera) )(.{1,90})", line)
-        if pair and not pair[2].startswith("//"):
+        if pair and not pair[2].startswith(("//", "[[")):
+            if pair[1].strip() in ("voir aussi", "see also", "sources", "references", "liens", "links", "related"):
+                continue
             yield pair[1].strip(), pair[2].strip()
             continue
         pair = re.fullmatch(r"(.{2,50}?) (enabled|disabled|active|desactive|obligatoire|interdit)", line)

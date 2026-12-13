@@ -168,7 +168,9 @@ def main():
 
             work = api("work")["threads"]
             check("hub shows named cross-agent work", any(len(x["sessions"]) == 3 for x in work))
-            check("review is readable", isinstance(api("audit")["items"], list))
+            flags = api("audit")["items"]
+            check("review finds the missing link without treating references as conflicts",
+                  {r["kind"] for r in flags} == {"broken"}, flags)
             rows = api("search", q="Release")["results"]
             check("search combines memories and sessions", any(r.get("kind") == "session" for r in rows))
             path = next(r["path"] for r in rows if r.get("stem") == "release")

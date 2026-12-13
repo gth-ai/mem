@@ -113,6 +113,7 @@ class Work(Sandbox):
             self.assertIn(expected, text)
         self.assertNotIn("Answer ee333333", text)
         self.assertIn("Keep Python", self.mem("resume", "--id", "dd22"))
+        self.assertIn("Keep Python", self.mem("resume", "--all", "--id", "dd22"))
         self.assertNotIn("Keep Python", self.mem("resume", "--id", "ee33"))
         self.mem("thread", "another", "--link", "cc11", code=1)
         self.mem("thread", "app", "--status", "done", "--next", "-")

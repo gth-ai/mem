@@ -1893,7 +1893,10 @@ def cmd_resume(args):
         return 0
     chosen = bool(words or args.id or args.agent or name)
     sid = pool[0]["id"] if pool else ""
-    notes = [] if args.all or (chosen and not pool) else read_handoffs(root, sid, not chosen and len(everything) < 2)
+    if args.all and pool and pool[0].get("cwd"):
+        root = project_root(pool[0]["cwd"])
+        work = work_list(root)
+    notes = [] if (args.all or chosen) and not pool else read_handoffs(root, sid, not args.all and not chosen and len(everything) < 2)
     if notes:
         ts, a, text = notes[0]
         print(L("## Note de relais laissée %s par %s\n\n%s\n", "## Handoff note left %s by %s\n\n%s\n") % (ago(ts), AGENT_LABEL.get(a, a), text))
