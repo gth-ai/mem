@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title data-en="Shared memory">Mémoire partagée</title>
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/controls.css">
 </head>
 <body>
 <header class="top">
@@ -17,6 +18,7 @@
   </div>
   <nav class="tabs" aria-label="Vues" data-en-aria-label="Views">
     <a href="#apercu" data-view="apercu" data-en="Overview">Aperçu</a>
+    <a href="#direct" data-view="direct"><span data-en="Live">En direct</span><span id="nav-now" hidden></span></a>
     <a href="#fils" data-view="fils" data-en="Threads">Fils</a>
     <a href="#qualite" data-view="qualite" data-en="Review">Qualité</a>
     <a href="#reseau" data-view="reseau" data-en="Network">Réseau</a>
@@ -67,10 +69,13 @@
       <h2 data-en="Agents and folders">Agents et dossiers</h2>
       <div class="filters" id="net-filters" role="group" aria-label="Période" data-en-aria-label="Period"></div>
     </div>
+    <div id="net-now" hidden></div>
     <div class="card chart" id="ch-net-agents"></div>
     <div class="sectionhead">
       <h2 data-en="Linked memories">Mémoires reliées</h2>
-      <label class="pick"><span data-en="Folder">Dossier</span> <select id="net-store"></select></label>
+      <div class="filters"><div id="net-scope"></div>
+        <label class="pick"><span data-en="Folder">Dossier</span> <select id="net-store"></select></label>
+      </div>
     </div>
     <div class="stats" id="net-tiles"></div>
     <div class="card chart" id="ch-net-mem"></div>
@@ -84,6 +89,7 @@
         <p class="lede" data-en="What the shared memory holds, and how the agents hand work over through it.">Ce que contient la mémoire commune, et comment les agents se relaient dessus.</p>
       </div>
     </div>
+    <a id="ov-now" href="#direct" class="card" hidden></a>
     <div class="stats" id="ov-tiles-mem"></div>
     <div class="charts two">
       <div class="card chart" id="ch-stores"></div>
@@ -100,6 +106,49 @@
       <div class="card chart" id="ch-handovers"></div>
       <div class="card chart" id="ch-folders"></div>
     </div>
+  </section>
+
+  <section id="view-direct" class="view page" hidden>
+    <div class="pagehead">
+      <div class="live-title">
+        <h1 data-en="Live sessions">Sessions en direct</h1>
+        <div id="live-status" class="pill" role="status" data-en="Connecting">Connexion</div>
+      </div>
+      <div id="live-actions"></div>
+    </div>
+    <div id="live-message" hidden></div>
+    <div id="live-stats" class="card" hidden></div>
+    <div id="live-alerts"></div>
+    <div id="live-groups" hidden>
+      <div class="sectionhead">
+        <div class="filters" id="live-kind" role="group" aria-label="Afficher" data-en-aria-label="Show">
+          <button type="button" class="toggle" data-kind="agent" aria-pressed="true"><span data-en="Sessions">Sessions</span> <span id="live-count"></span></button>
+          <button type="button" class="toggle" data-kind="shared" aria-pressed="false"><span data-en="Shared services">Services partagés</span> <span id="live-shared"></span></button>
+          <button type="button" class="toggle" data-kind="unassigned" aria-pressed="false" hidden><span data-en="Unlinked tools">Outils sans session</span> <span id="live-unassigned"></span></button>
+        </div>
+        <div class="filters">
+          <input id="live-query" type="search" autocomplete="off" spellcheck="false" placeholder="Projet, agent ou titre" data-en-placeholder="Project, agent or title" aria-label="Filtrer la liste" data-en-aria-label="Filter the list">
+          <label class="pick"><span data-en="Sort">Tri</span>
+            <select id="live-sort">
+              <option value="recent" data-en="Recent activity">Activité récente</option>
+              <option value="rss" data-en="Memory">Mémoire</option>
+              <option value="cpu" data-en="CPU">Processeur</option>
+              <option value="start" data-en="Oldest first">Ancienneté</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div id="live-selection" hidden></div>
+      <div id="live-list"></div>
+    </div>
+    <div id="live-recent"></div>
+    <div id="live-history" class="card chart" hidden></div>
+    <details id="live-info" class="card broken">
+      <summary data-en="How to read these figures">Comment lire ces chiffres</summary>
+      <p data-en="The processor share is relative to all cores on this computer. Each session includes its tools. Shared services are counted separately. Several processes can use the same memory, so their sum may exceed physical memory.">La part du processeur tient compte de tous les cœurs de cet ordinateur. Chaque session inclut ses outils. Les services partagés sont présentés à part. Plusieurs processus peuvent utiliser la même mémoire, leur somme peut donc dépasser la mémoire physique.</p>
+      <p data-en="Activity reflects recent processor use or a change in running tools. Even a quiet session may be waiting for a reply. Check the conversation and save your work before stopping an agent.">L’activité reflète l’utilisation récente du processeur ou un changement dans les outils ouverts. Une session peu active peut attendre une réponse. Vérifie la conversation et sauvegarde ton travail avant d’arrêter un agent.</p>
+      <p id="live-tools"></p>
+    </details>
   </section>
 
   <section id="view-memoires" class="view memoires" hidden>
@@ -143,6 +192,8 @@
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="tip" id="tip" role="tooltip" hidden></div>
 <script src="/charts.js"></script>
+<script src="/controls.js"></script>
+<script src="/monitor.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

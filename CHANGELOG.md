@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Monitor local agent processes on macOS and Linux with `mem monitor` or **Live** in `mem ui`. Optional sampling every 15 seconds tracks CPU, memory, child processes and alerts with a rolling 24-hour history excluded from sync.
+- Open the matching conversation, thread, memories or network from **Live**. Follow live badges back to the session or filtered list. The hub shows CPU as a share of the machine. CLI process and group percentages use 100% per logical core.
+- Inspect local OrbStack container usage on demand on macOS. Container names and metrics stay outside the monitor history.
+- Start, stop or restart monitoring from the hub. On macOS, preview and confirm actions to stop or restart eligible sessions, reopen saved conversations in Terminal or open supported applications. The separate `mem monitor close PID` command requires a hook-confirmed session and 30 quiet minutes.
+
 ## 2.0.0
 
 - Preview and sync selected Markdown memories and named thread checkpoints through an existing private shared folder. Resolve conflicting edits explicitly, including changes made while offline.

@@ -33,7 +33,7 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **One memory, plain files.** Memories are Markdown files with a small front matter. They stay where each agent already writes them; `mem` links and indexes them in `~/.agents/memory`.
 - **Resume a task.** Select one session by ID or topic, or follow several sessions in a named thread. Decisions and next steps link back to their sources.
 - **Every agent knows about it.** `mem install` adds a short instruction block to each agent's global instructions, a startup hook where the agent supports one, and a read-only MCP server for agents without a terminal.
-- **A local hub to look at it.** `mem ui` opens a read-only page on `127.0.0.1`: memories, agent activity on one timeline, a network view of which agent works where and which memories link to each other, connection status, handoff notes.
+- **A local hub.** `mem ui` brings memories, agent activity, project links, connection status and handoffs together on `127.0.0.1`. Enable [live monitoring](#live-sessions) to see which sessions are using resources and manage supported sessions on macOS.
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
@@ -124,13 +124,13 @@ Running `mem install` again is safe: it only adds what is missing and updates wh
 
 ```
 mem                     context of the current folder (memories + latest work by any agent)
-mem resume              pick up the work another agent left here (one thread at a time)
+mem resume              print the context another agent left here (one thread at a time)
 mem search <words>      search every memory of every project
 mem show <name>         read a memory
 mem add "<title>" --desc "<one line>" --body "<details>"   save a durable fact (--global: valid everywhere)
 mem handoff "<state, next step, blockers>"                  leave a note before switching agents
 mem thread              list named project threads
-mem resume --thread NAME      resume a checkpoint and its latest linked session
+mem resume --thread NAME      show a checkpoint and its latest linked session
 mem search --sessions WORDS   also search recent conversations
 mem audit               list memories to review
 mem history NAME        show versions
@@ -138,6 +138,7 @@ mem restore NAME VERSION      preview a restore
 mem sync --help         select items to exchange
 mem sessions            recent sessions, all agents, all projects
 mem ui                  open the hub in the browser
+mem monitor             show the latest local sample on macOS or Linux
 mem doctor              check every connection
 mem uninstall           show what install added; --yes removes it
 ```
@@ -170,6 +171,39 @@ Latest answer from the agent:
 
 In practice the agents run these commands themselves: the instruction block tells them to look at the memory before assuming anything, to run `mem resume` when you say "continue" or come from another agent, and to save durable facts with `mem add`. `mem add` refuses text that looks like a secret (keys, tokens): the memory holds where to find a secret, never the secret.
 
+## Live sessions
+
+On macOS and Linux, open `mem ui` and choose **Live → Start monitoring**, or run `mem monitor start`. One local collector per hub samples your account’s processes every 15 seconds. Closing the page or running `mem ui --stop` leaves monitoring active. After a reboot, the next compatible agent hook restarts an enabled collector. **Stop monitoring** and **Restart monitoring** affect only the collector. Other mem features remain available on Windows.
+
+**Overview** shows the open session count, CPU, memory pressure, RAM and swap. Follow a **Live** badge from Activity, search results, Threads or Handoffs to the matching session. Agents and project views also link to matching groups. From **Live**, open the conversation, linked thread, project memories or network when available. Expand **Resource details** to see what each child process uses.
+
+```sh
+mem monitor                     # latest snapshot and root PIDs
+mem monitor inspect 1234        # processes in one group
+mem monitor history -n 30       # latest thirty points
+mem monitor history -n 5 --json # includes groups at each point
+mem monitor alerts              # alerts from the last 24 hours
+mem monitor start --quiet       # retain hub alerts without macOS notifications
+mem monitor stop                # stop collecting and disable automatic restart
+mem monitor stop --purge        # also delete the recorded samples
+```
+
+**Coverage.** The count reflects detected command-line agent groups. Shared services can host several conversations and appear separately, as do recognizable unattached tools. Launcher names and permissions affect detection. A hook or local metadata from Claude Code, Codex or Antigravity can identify a conversation. A folder name alone cannot establish a match.
+
+**OrbStack on macOS.** In **Shared services**, choose **View containers** to see each running container’s name, memory and CPU share. The hub reads only the local OrbStack Docker socket. The hub caches results in memory for 30 seconds and excludes them from history. Docker totals omit some virtual machine memory.
+
+**CPU and memory.** The hub shows CPU as a share of the whole machine. The CLI and JSON report 100% per logical core for individual processes and groups. On eight cores, 200% in the CLI is 25% in the hub. System CPU always uses a 0–100% scale and needs two samples. Process CPU uses the `ps` estimate on macOS and normally the change between samples on Linux, falling back to a lifetime average. Summing resident memory (RSS) can count shared pages more than once. macOS reports memory pressure directly. mem estimates RAM use from anonymous, wired and compressed pages. On Linux, available RAM at or below 10% signals high pressure and at or below 5% signals critical pressure.
+
+**Alerts.** The hub flags critical pressure immediately, high pressure after two minutes, agent RSS growth of at least 1 GiB within five minutes, at least 200 tracked helper processes (Node.js, MCP, node_repl and codedb) for five minutes, and unattached tools parented by PID 1 after thirty quiet minutes. Each alert type has a 30-minute cooldown per group. Local notifications depend on macOS permissions and omit project and session names. **Low activity** means five minutes below 1% of one core with no change in group membership or new hook. The agent may still be waiting for input or a remote service.
+
+**Privacy.** The collector updates the latest snapshot on disk each time it samples. It saves a history point every minute and on alerts, keeping a rolling 24 hours while running. The cache in `~/.agents/memory/.cache/monitor/` or `$MEM_HUB/.cache/monitor/` includes available session IDs, directory names, process labels, PIDs, metrics and timestamps. Some launch arguments are inspected in memory. Samples exclude command lines, environment variables, full paths, conversation titles and messages. The local hub looks up titles and paths for display. `mem sync` excludes the cache. Stopping leaves history on disk until collection resumes and old points expire, or you run `mem monitor stop --purge`.
+
+### Session controls on macOS
+
+**In the hub**, **Stop** and **Restart** can interrupt active work. Check the preview and save your work before confirming. **Restart** waits for the agent to exit, then requests the saved conversation in Terminal. **Resume in Terminal** is also available from Activity for eligible closed sessions. Running commands and unsaved state cannot be recovered this way. See [supported agents and checks](docs/v2.md#control-sessions-on-macos).
+
+**In the terminal**, `mem monitor close 1234` previews a close only for a session identified by a hook and quiet for at least 30 minutes. After reviewing and saving your work, use the printed command with `--saved --confirm` within two minutes. Both interfaces recheck the target and send SIGTERM only to the root process. mem never closes sessions automatically. `mem resume` prints context without launching an agent.
+
 ## What `mem install` changes
 
 Only agents that are present on the machine are touched. Every file it edits gets a copy in `~/.agents/memory/.backups/`, except files that may hold tokens (Gemini, Hermes, OpenClaw settings), which are edited in place and never copied.
@@ -193,7 +227,9 @@ mem uninstall          # lists everything install added, changes nothing
 mem uninstall --yes    # removes it
 ```
 
-This removes the blocks, rule files, hooks, MCP entries, Grok allow rules, the skill and the `mem` link, and stops the page. Memories stay in each agent's folders, and the hub `~/.agents/memory` stays too (index, handoff notes, settings): delete that folder if you want it gone. Codex keeps a record of the hook approval in its `config.toml`; it has no effect once the hook is gone.
+This removes the blocks, rule files, hooks, MCP entries, Grok allow rules, the skill and the `mem` link, and stops the page. If monitoring is enabled, uninstall also stops it and deletes its samples. If you stopped it earlier, run `mem monitor stop --purge` before uninstalling to remove any retained history.
+
+Memories stay in each agent’s folders. The hub folder `~/.agents/memory` retains the index, handoff notes and settings. Delete that folder if you want it gone. Codex keeps a record of the hook approval in its `config.toml`. It has no effect once the hook is gone.
 
 ## Settings
 
@@ -207,7 +243,7 @@ Optional key: `"no_em_dash": true` replaces em dashes with colons in the notes `
 
 ## The page
 
-`mem ui` serves the hub on `http://127.0.0.1:7717/`. It listens on this machine only, refuses requests addressed to any other host name, is read-only and only opens memories that are in the index. It restarts by itself when a Claude Code, Antigravity or Gemini CLI session starts; `mem ui --stop` stops it for good.
+`mem ui` serves the hub on `http://127.0.0.1:7717/` by default. It listens on loopback and accepts `127.0.0.1` and `localhost`. Use it on a trusted machine as there is no separate login. Memories are read-only in the hub. Local controls require a same-origin request, a preview and a one-time confirmation within 90 seconds. The server chooses the command and working directory. `mem ui --stop` stops the page and disables automatic startup by agent hooks until you run `mem ui` again.
 
 ## Status
 

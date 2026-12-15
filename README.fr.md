@@ -33,7 +33,7 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Une mémoire, des fichiers simples.** Les mémoires sont des fichiers Markdown avec un court en-tête. Elles restent là où chaque agent les écrit déjà ; `mem` les relie et les indexe dans `~/.agents/memory`.
 - **Reprendre un travail.** Une session par identifiant ou sujet, ou plusieurs sessions reliées dans un fil nommé. Les décisions et les prochaines étapes indiquent leur source.
 - **Tous les agents sont au courant.** `mem install` ajoute un court bloc de consignes aux instructions globales de chaque agent, un hook de démarrage là où l'agent en accepte un, et un serveur MCP en lecture seule pour les agents sans terminal.
-- **Un hub local pour tout voir.** `mem ui` ouvre une page en lecture seule sur `127.0.0.1` : les mémoires, l'activité des agents sur une même ligne de temps, un réseau de qui travaille où et des mémoires qui se renvoient les unes aux autres, l'état des branchements, les notes de relais.
+- **Un hub local.** `mem ui` réunit sur `127.0.0.1` les mémoires, l’activité des agents, les liens entre projets, l’état des branchements et les notes de relais. Active le [suivi en direct](#sessions-en-direct) pour voir quelles sessions consomment des ressources et gérer les sessions compatibles sur macOS.
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
@@ -124,13 +124,13 @@ Relancer `mem install` est sans danger : la commande n'ajoute que ce qui manque 
 
 ```
 mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
-mem resume              reprendre le travail qu'un autre agent a laissé ici (un fil à la fois)
+mem resume              afficher le contexte laissé ici par un autre agent (un fil à la fois)
 mem search <mots>       chercher dans toutes les mémoires de tous les projets
 mem show <nom>          lire une mémoire
 mem add "<titre>" --desc "<une ligne>" --body "<détail>"   mémoriser un fait durable (--global : valable partout)
 mem handoff "<état, prochaine étape, points bloquants>"     laisser une note avant de changer d'agent
 mem thread              lister les fils nommés du projet
-mem resume --thread NOM reprendre la fiche et la dernière conversation liée
+mem resume --thread NOM afficher la fiche et la dernière conversation liée
 mem search --sessions MOTS    chercher aussi dans les conversations
 mem audit               repérer les fiches à vérifier
 mem history NOM         afficher les versions
@@ -138,6 +138,7 @@ mem restore NOM VERSION prévisualiser la restauration
 mem sync --help         choisir les éléments à échanger
 mem sessions            sessions récentes, tous agents, tous projets
 mem ui                  ouvrir le hub dans le navigateur
+mem monitor             afficher le dernier relevé local sur macOS ou Linux
 mem doctor              vérifier chaque branchement
 mem uninstall           montrer ce que l'installation a ajouté ; --yes le retire
 ```
@@ -170,6 +171,39 @@ Dernière réponse de l'agent :
 
 En pratique, ce sont les agents qui lancent ces commandes : le bloc de consignes leur dit de consulter la mémoire avant de supposer quoi que ce soit, de lancer `mem resume` quand on dit « continue » ou qu'on arrive d'un autre agent, et de noter les faits durables avec `mem add`. `mem add` refuse un texte qui ressemble à un secret (clé, jeton) : la mémoire dit où trouver un secret, jamais le secret lui-même.
 
+## Sessions en direct
+
+Sur macOS et Linux, ouvre `mem ui` et choisis **En direct → Activer le suivi**, ou lance `mem monitor start`. Un collecteur local par hub relève les processus de ton compte toutes les 15 secondes. Le suivi continue si tu fermes la page ou lances `mem ui --stop`. Après un redémarrage, le prochain hook compatible relance le collecteur si le suivi est activé. **Arrêter le suivi** et **Relancer le suivi** agissent uniquement sur le collecteur. Sous Windows, les autres fonctions de mem restent disponibles.
+
+**Aperçu** affiche le nombre de sessions ouvertes, le CPU, la pression mémoire, la RAM et le swap. Depuis Activité, les résultats de recherche, Fils ou Relais, clique sur **En direct** pour retrouver la session correspondante. Des liens depuis Agents et les vues du projet mènent aussi aux groupes concernés. Depuis **En direct**, ouvre la conversation, le fil lié, les mémoires ou le réseau du projet quand ils sont disponibles. Déplie **Voir les ressources** pour examiner la consommation des processus enfants.
+
+```sh
+mem monitor                     # dernier relevé et PID de chaque groupe
+mem monitor inspect 1234        # détails des processus du groupe
+mem monitor history -n 30       # trente derniers points
+mem monitor history -n 5 --json # y compris les groupes de chaque point
+mem monitor alerts              # alertes des dernières 24 heures
+mem monitor start --quiet       # garder les alertes dans le hub sans notification macOS
+mem monitor stop                # arrêter le suivi et sa relance
+mem monitor stop --purge        # arrêter et effacer aussi les relevés
+```
+
+**Périmètre.** Le compteur indique les groupes d’agents en ligne de commande détectés. Les services partagés peuvent héberger plusieurs conversations et apparaissent à part, tout comme certains outils isolés. La détection dépend des lanceurs et des droits de lecture. Un hook ou des métadonnées locales de Claude Code, Codex ou Antigravity peuvent identifier une conversation. Un nom de dossier seul ne suffit pas.
+
+**OrbStack sur macOS.** Dans **Services partagés**, choisis **Voir les conteneurs** pour afficher le nom, la mémoire et la part du processeur de chaque conteneur actif. Le hub consulte uniquement le socket Docker local d’OrbStack. Le hub garde les résultats en mémoire pendant 30 secondes et les exclut de l’historique. Les totaux de Docker omettent une partie de la mémoire de la machine virtuelle.
+
+**CPU et mémoire.** Le hub affiche la part du processeur à l’échelle de la machine. Le terminal et le JSON comptent 100 % par cœur logique pour les processus et les groupes. Sur huit cœurs, 200 % dans le terminal correspondent à 25 % dans le hub. Le CPU global va toujours de 0 à 100 % et nécessite deux relevés. Pour chaque processus, mem utilise l’estimation de `ps` sur macOS. Sous Linux, il mesure la différence entre deux relevés ou, à défaut, la moyenne depuis le lancement. La somme de la mémoire résidente (RSS) peut compter plusieurs fois des pages partagées. macOS indique directement la pression mémoire. mem estime la RAM utilisée d’après les pages anonymes, câblées et compressées. Sous Linux, une mémoire disponible de 10 % ou moins indique une pression élevée, et de 5 % ou moins une pression critique.
+
+**Alertes.** Le hub signale immédiatement une pression critique, une pression élevée pendant deux minutes, une hausse d’au moins 1 Gio de RSS en cinq minutes pour un agent, au moins 200 processus auxiliaires suivis (Node.js, MCP, node_repl et codedb) pendant cinq minutes, ou un outil isolé rattaché au PID 1 et calme depuis trente minutes. Le même signal est limité à une fois par demi-heure par groupe. Les notifications locales dépendent des autorisations macOS et omettent les noms de projets et de sessions. **Peu d’activité** indique cinq minutes sous 1 % d’un cœur sans changement de processus ni nouveau hook. L’agent peut encore attendre une réponse ou un service distant.
+
+**Confidentialité.** Le collecteur met à jour le dernier relevé sur disque à chaque mesure. Il ajoute un point à l’historique chaque minute et lors des alertes, sur 24 heures glissantes pendant la collecte. Le cache dans `~/.agents/memory/.cache/monitor/` ou `$MEM_HUB/.cache/monitor/` inclut les identifiants de session disponibles, noms de dossiers, types de processus, PID, mesures et heures. Les arguments de certains lanceurs sont examinés en mémoire. Les relevés excluent les commandes, variables d’environnement, chemins complets, titres et messages des conversations. Le hub local retrouve les titres et les chemins pour l’affichage. `mem sync` exclut le cache. Après l’arrêt, l’historique reste sur disque jusqu’à l’expiration des anciens points à la reprise du suivi ou jusqu’à `mem monitor stop --purge`.
+
+### Commandes de session sur macOS
+
+**Dans le hub**, **Arrêter** et **Relancer** peuvent interrompre une tâche en cours. Vérifie l’aperçu et sauvegarde ton travail avant de confirmer. **Relancer** attend la fin de l’agent, puis demande la reprise de la conversation enregistrée dans Terminal. **Reprendre dans Terminal** est aussi disponible depuis Activité pour certaines sessions fermées. Les commandes en cours et les données non sauvegardées ne sont pas restaurées. Consulte [les agents compatibles et les vérifications](docs/v2.fr.md#gérer-les-sessions-sur-macos).
+
+**Dans le terminal**, `mem monitor close 1234` propose un aperçu uniquement pour une session identifiée par un hook et calme depuis au moins 30 minutes. Après vérification et sauvegarde, utilise la commande indiquée avec `--saved --confirm` sous deux minutes. Les deux interfaces revérifient la cible et envoient SIGTERM au seul processus racine. mem ne ferme jamais de session automatiquement. `mem resume` affiche le contexte sans lancer d’agent.
+
 ## Ce que `mem install` modifie
 
 Seuls les agents présents sur la machine sont touchés. Chaque fichier modifié a une copie dans `~/.agents/memory/.backups/`, sauf les fichiers qui peuvent contenir des jetons (réglages de Gemini, Hermes, OpenClaw), modifiés sur place et jamais copiés.
@@ -193,7 +227,9 @@ mem uninstall          # liste tout ce que l'installation a ajouté, sans rien c
 mem uninstall --yes    # le retire
 ```
 
-Cela retire les blocs, les règles, les hooks, les entrées MCP, les règles d'autorisation de Grok, le skill et le lien `mem`, et arrête la page. Les mémoires restent dans les dossiers de chaque agent, et le hub `~/.agents/memory` aussi (index, notes de relais, réglages) : supprimer ce dossier pour l'effacer. Codex garde la trace de l'approbation du hook dans son `config.toml` ; elle reste sans effet une fois le hook retiré.
+Cela retire les blocs, les règles, les hooks, les entrées MCP, les règles d’autorisation de Grok, le skill et le lien `mem`, et arrête la page. Si le suivi est activé, la désinstallation l’arrête et supprime ses relevés. Si tu l’as déjà arrêté, lance `mem monitor stop --purge` avant de désinstaller pour effacer l’historique conservé.
+
+Les mémoires restent dans les dossiers de chaque agent. Le dossier du hub `~/.agents/memory` conserve l’index, les notes de relais et les réglages. Tu peux supprimer ce dossier pour les effacer. Codex garde la trace de l’approbation du hook dans son `config.toml`. Elle reste sans effet une fois le hook retiré.
 
 ## Réglages
 
@@ -207,7 +243,7 @@ Clé facultative : `"no_em_dash": true` remplace les tirets cadratins par des de
 
 ## La page
 
-`mem ui` sert le hub sur `http://127.0.0.1:7717/`. Elle n'écoute que sur cette machine, refuse toute requête adressée à un autre nom d'hôte, est en lecture seule et n'ouvre que les mémoires présentes dans l'index. Elle se relance seule au démarrage d'une session Claude Code, Antigravity ou Gemini CLI ; `mem ui --stop` l'arrête pour de bon.
+`mem ui` sert le hub sur `http://127.0.0.1:7717/` par défaut. Le serveur écoute uniquement sur cette machine et accepte `127.0.0.1` et `localhost`. Utilise-le sur une machine de confiance car il n’y a pas d’authentification séparée. Les mémoires restent en lecture seule dans le hub. Les commandes locales exigent une requête de même origine, un aperçu et une confirmation à usage unique sous 90 secondes. Le serveur choisit la commande et le dossier de travail. `mem ui --stop` arrête le serveur web et désactive sa relance par les hooks jusqu’au prochain `mem ui`.
 
 ## État
 

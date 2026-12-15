@@ -921,7 +921,7 @@ def codex_sessions(scope, days, limit):
     return out
 
 
-def codex_events(path):
+def codex_events(path, title_only=False):
     users, assistants = [], []
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -944,6 +944,8 @@ def codex_events(path):
                     txt = clean_user_text(txt)
                     if txt:
                         users.append((ts, txt))
+                        if title_only:
+                            break
                 elif p.get("role") == "assistant" and txt:
                     assistants.append((ts, txt))
     except OSError:
@@ -1259,7 +1261,10 @@ def session_events(sess, want_users=3):
 def session_title(sess):
     if sess.get("title"):
         return redact(sess["title"])
-    title, users, _ = session_events(sess, 1)
+    if sess["agent"] == "codex":
+        title, users, _ = codex_events(sess["path"], title_only=True)
+    else:
+        title, users, _ = session_events(sess, 1)
     sess["title"] = title or (one_line(users[-1][1], 70) if users else L("(sans titre)", "(untitled)"))
     return redact(sess["title"])
 
@@ -2115,6 +2120,14 @@ def cmd_hook(args):
     except Exception:
         print("{}")
     try:
+        if not args.text and os.path.isfile(os.path.join(CACHE_DIR, "monitor", "enabled")):
+            from memlib import monitor
+            store = monitor.Store(HUB)
+            monitor.launch(store, MEM_SCRIPT, LANG)
+            store.record_hook(agent, sid, cwd)
+    except Exception:
+        pass  # Monitoring must never affect agent startup.
+    try:
         if not args.text:
             ui_autostart()
     except Exception:
@@ -2828,6 +2841,10 @@ def cmd_uninstall(args):
         print(L("\nRien n'a été modifié. Pour appliquer : mem uninstall --yes",
                 "\nNothing was changed. To apply: mem uninstall --yes"))
         return 0
+    if os.path.isfile(os.path.join(CACHE_DIR, "monitor", "enabled")):
+        from memlib import monitor
+        if not monitor.disable(monitor.Store(HUB), purge=True):
+            raise ValueError(L("Arrêt du suivi en attente.", "Monitor stop pending."))
     ui_stop(UI_PORT)
     failed = 0
     for what, path, fn in plan:
@@ -3089,9 +3106,9 @@ def cmd_mcp(args):
     return 0
 
 
-# ───────────────────────── interface web locale (lecture seule) ─────────────────────────
+# ───────────────────────── interface web locale ─────────────────────────
 # `mem ui` ouvre le hub dans le navigateur. Le serveur n'écoute que sur 127.0.0.1,
-# ne sert que des GET et n'ouvre que les mémoires indexées.
+# les actions passent par un aperçu local et une confirmation à usage unique.
 
 UI_DIR = os.path.join(CODE_DIR, "ui")
 UI_PORT = int(os.environ.get("MEM_PORT") or 7717)
@@ -3099,6 +3116,9 @@ UI_PID = os.path.join(CACHE_DIR, "ui.pid")
 UI_STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
              "/app.css": ("app.css", "text/css; charset=utf-8"),
              "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+             "/controls.js": ("controls.js", "application/javascript; charset=utf-8"),
+             "/controls.css": ("controls.css", "text/css; charset=utf-8"),
+             "/monitor.js": ("monitor.js", "application/javascript; charset=utf-8"),
              "/charts.js": ("charts.js", "application/javascript; charset=utf-8")}
 _ui_cache = {"stores": (0, None), "titles": {}}
 
@@ -3219,7 +3239,8 @@ def ui_session(agent, sid):
     if len(last) > 6000:
         last = "[…] " + last[-6000:]
     native = {"claude": "claude --resume %s", "codex": "codex resume %s", "agy": "agy --conversation %s",
-              "grok": "grok --resume %s", "gemini": "gemini --resume latest  (session %s)"}[agent] % sid
+              "grok": "grok --resume %s"}.get(agent)
+    native = native % sid if native else ""
     row = ui_session_row(sess)
     row.update({"users": [{"ts": ts, "text": redact(one_line(t, 1500))} for ts, t in users[-6:]],
                 "answer": redact(last), "native": native, "resume": "mem resume --all --id %s" % sid,
@@ -3396,7 +3417,7 @@ def ui_handoffs():
 def ui_build():
     try:
         sources = [MEM_SCRIPT] + glob.glob(os.path.join(CODE_DIR, "bin", "memlib", "*.py"))
-        sources += [os.path.join(UI_DIR, f) for f in ("app.js", "index.html", "app.css", "charts.js")]
+        sources += [os.path.join(UI_DIR, f) for f, _ in UI_STATIC.values()]
         return RELEASE + "-" + str(max(os.stat(p).st_mtime_ns for p in sources))
     except OSError:
         return "0"
@@ -3407,6 +3428,10 @@ def ui_serve(port):
     import urllib.parse
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     build = ui_build()
+    from memlib import controls, live
+    hub = live.Hub(HUB, lambda: collect_sessions(None, days=365000, limit=sys.maxsize),
+                   ui_session_row, all_stores, work_list, codex_homes, L)
+    actions = controls.Controls(hub, MEM_SCRIPT, LANG)
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -3429,6 +3454,31 @@ def ui_serve(port):
             self.end_headers()
             self.wfile.write(data)
 
+        def do_POST(self):
+            if self.path not in ("/api/control/preview", "/api/control/confirm"):
+                return self.send(404, "{}")
+            if not controls.valid_request(self.headers, self.server.server_port):
+                return self.send(403, "{}")
+            size = self.headers.get("Content-Length", "")
+            if not size.isascii() or not size.isdigit() or len(size) > 4 or not 0 < int(size) <= 2048:
+                return self.send(413, "{}")
+            try:
+                self.connection.settimeout(5)
+                body = json.loads(self.rfile.read(int(size)).decode("utf-8"))
+                if not isinstance(body, dict) or not isinstance(body.get("action", ""), str):
+                    return self.send(400, "{}")
+            except (ValueError, OSError, RecursionError):
+                return self.send(400, "{}")
+            try:
+                with lock:
+                    fn = actions.preview if self.path.endswith("/preview") else actions.confirm
+                    result = fn(body)
+                return self.send(200, json.dumps(result, ensure_ascii=False))
+            except ValueError as exc:
+                return self.send(409, json.dumps({"error": str(exc)}))
+            except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                return self.send(409, json.dumps({"error": L("Action indisponible. Vérifie la session.", "Action unavailable. Check the session.")}))
+
         def do_GET(self):
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
             if host not in ("127.0.0.1", "localhost"):  # pas de lecture par un autre site (rebinding DNS)
@@ -3445,13 +3495,30 @@ def ui_serve(port):
                     return self.send(200, body, ctype)
                 if u.path == "/api/ping":
                     return self.send(200, json.dumps({"app": "memoire-partagee", "build": build, "pid": os.getpid()}))
+                if u.path == "/api/monitor/containers":
+                    # Do not hold the hub lock while waiting for Docker. No host, context
+                    # or command is supplied by the client, and no results go into history.
+                    if (self.headers.get("X-Mem-View") != "containers" or
+                            self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+                        return self.send(403, "{}")
+                    groups = hub.store.read(limit=0, alert_limit=0)["groups"]
+                    if not any(g["kind"] == "shared" and g["agent"] == "orbstack" for g in groups):
+                        return self.send(409, "{}")
+                    from memlib import containers
+                    try:
+                        items = containers.snapshot()
+                    except OSError:
+                        return self.send(503, "{}")
+                    return self.send(200, json.dumps({"items": items}))
                 with lock:
-                    if u.path == "/api/overview":
+                    if u.path == "/api/monitor":
+                        data = hub.read(brief=q.get("brief") == "1")
+                    elif u.path == "/api/overview":
                         data = ui_overview()
                     elif u.path == "/api/memory":
                         data = ui_memory(q.get("path", ""))
                     elif u.path == "/api/work":
-                        data = {"threads": [dict(r, fields=threads.summary(r)) for r in work_list()]}
+                        data = {"threads": [dict(r, fields=threads.summary(r), key=live.thread_key(r)) for r in work_list()]}
                     elif u.path == "/api/audit":
                         data = {"items": quality.audit(ui_stores(), parse_memory)}
                     elif u.path == "/api/diff":
@@ -3465,6 +3532,10 @@ def ui_serve(port):
                         data = ui_sessions(ui_days(q, 14))
                     elif u.path == "/api/session":
                         data = ui_session(q.get("agent", ""), q.get("id", ""))
+                        if data:
+                            groups = hub.store.read(limit=0, alert_limit=0)["groups"]
+                            session = hub.scan().get((data["agent"], data["id"]))
+                            data["can_resume"] = bool(session and hub.resumable(session, groups))
                     elif u.path == "/api/stats":
                         data = ui_stats(ui_days(q, 30))
                     elif u.path == "/api/network":
@@ -3598,7 +3669,7 @@ def cmd_ui(args):
             print(L("L'interface n'a pas démarré. Journal : %s", "The interface did not start. Log: %s") % os.path.join(CACHE_DIR, "ui.log"))
             return 1
     print(L("Interface du hub : %s", "Hub interface: %s") % url)
-    print(L("(lecture seule, visible seulement depuis cette machine ; arrêt : mem ui --stop)", "(read-only, visible only from this machine; stop: mem ui --stop)"))
+    print(L("(visible seulement depuis cette machine, arrêt avec mem ui --stop)", "(local to this machine, stop with mem ui --stop)"))
     if not args.no_open:
         if sys.platform == "darwin":
             subprocess.run(["open", url], check=False)
@@ -3625,7 +3696,8 @@ Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien r
   mem add "<titre>" ...   mémoriser un fait durable
   mem handoff "<texte>"   laisser une note de relais avant de changer d'agent
   mem sessions            sessions récentes, tous agents, tous projets
-  mem ui                  ouvrir le hub dans le navigateur (local, lecture seule)
+  mem monitor [start|stop|inspect PID|history|alerts|close PID]   sessions en direct
+  mem ui                  ouvrir le hub dans le navigateur (local)
   mem install | doctor | uninstall | list | path | index
 
 Les mémoires restent là où chaque agent les écrit ; le hub (~/.agents/memory) les relie et les indexe.
@@ -3643,7 +3715,8 @@ Antigravity, Gemini CLI, Grok...), so work moves from one agent to another witho
   mem add "<title>" ...   save a durable fact
   mem handoff "<text>"    leave a handoff note before switching agents
   mem sessions            recent sessions, all agents, all projects
-  mem ui                  open the hub in the browser (local, read-only)
+  mem monitor [start|stop|inspect PID|history|alerts|close PID]   live sessions
+  mem ui                  open the hub in the browser (local)
   mem install | doctor | uninstall | list | path | index
 
 Memories stay where each agent writes them; the hub (~/.agents/memory) only links and indexes them.
@@ -3651,7 +3724,7 @@ Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --l
 
 
 COMMANDS = ("sync", "audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
-            "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "help")
+            "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "monitor", "help")
 
 
 def main(argv):
@@ -3777,7 +3850,7 @@ def main(argv):
                    help=L("ajoute l'outil de reprise du dossier courant (agents de code locaux seulement) ; "
                         "AGENT nomme l'appelant, pour que sa propre session soit écartée", "adds the resume tool for the current folder (local coding agents only); AGENT names the caller, so its own session is left out"))
 
-    p = sub.add_parser("ui", help=L("ouvrir le hub dans le navigateur (interface locale, lecture seule)", "open the hub in the browser (local interface, read-only)"))
+    p = sub.add_parser("ui", help=L("ouvrir le hub dans le navigateur (interface locale)", "open the hub in the browser (local interface)"))
     p.add_argument("--port", type=int, default=UI_PORT)
     p.add_argument("--no-open", action="store_true", help=L("ne pas ouvrir le navigateur", "do not open the browser"))
     p.add_argument("--stop", action="store_true", help=L("arrêter l'interface", "stop the interface"))
@@ -3786,6 +3859,16 @@ def main(argv):
     p = sub.add_parser("hook", help=L("sortie pour un hook de démarrage", "output for a startup hook"))
     p.add_argument("agent", choices=["claude", "codex", "gemini", "agy", "grok"])
     p.add_argument("--text", action="store_true")
+
+    if argv[0] == "monitor":
+        from memlib import monitor_cli
+        monitor_cli.parser(sub, L)
+        args = ap.parse_args(argv)
+        try:
+            return monitor_cli.run(args, HUB, MEM_SCRIPT, LANG, L)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            print("mem monitor: " + str(exc), file=sys.stderr)
+            return 1
 
     args = ap.parse_args(argv)
     fn = {

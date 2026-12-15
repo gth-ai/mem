@@ -1,5 +1,5 @@
 "use strict";
-// Interface locale du hub de mémoire partagée. Lecture seule : tout vient de `mem ui`.
+// Interface locale du hub de mémoire partagée. Les actions confirmées passent par `mem ui`.
 
 const state = { overview: null, store: "tous", mem: null, query: "", results: null,
                 days: 14, agent: "tous", sessions: null, open: {}, home: "", stats: null, statDays: 30,
@@ -176,7 +176,7 @@ function renderStores() {
   box.replaceChildren();
   const button = (key, label, n, title) => h("button", { class: "store", type: "button", title: title || null,
     "aria-pressed": String(state.store === key && !state.query),
-    onclick: () => { state.store = key; state.query = ""; $("#q").value = ""; state.results = null; renderStores(); renderList(); } },
+    onclick: () => showStore(key) },
     h("span", { text: label }), h("span", { class: "n", text: String(n) }));
   box.append(button("tous", t("Toutes les mémoires", "All memories"), state.overview.total));
   for (const [key, title] of GROUPS) {
@@ -215,11 +215,12 @@ function renderList() {
     title = s && s.label === "global" ? t("Mémoires globales", "Global memories") : state.store;
     sub = s ? tilde(s.dir) : ""; withStore = false;
   }
-  box.append(h("div", { class: "listhead" }, h("strong", { text: title }), h("span", { text: sub })));
+  box.append(h("div", { class: "listhead" }, h("strong", { text: title }), h("span", { text: sub }),
+    !withStore && HubLinks.badge("store", state.store)));
   if (!items.length) box.append(h("div", { class: "empty", text: state.query ? t("Aucun résultat.", "No results.") : t("Aucune mémoire ici.", "No memory here.") }));
   for (const m of items) {
     if (m.kind === "session") {
-      box.append(h("button", { class: "item", type: "button", onclick: () => {
+      box.append(h("div", {class:"monitor-result"}, h("button", { class: "item", type: "button", onclick: () => {
         state.mem = null;
         document.body.classList.add("reading");
         const detail = h("div", { class: "inner detail" });
@@ -228,13 +229,24 @@ function renderList() {
         fillSession(m, detail);
       } }, h("span", { class: "t", text: m.title }), h("span", { class: "d", text: tilde(m.cwd) }),
       h("span", { class: "meta" }, h("span", { class: "chip", text: t("Conversation", "Conversation") }),
-      h("span", { class: "chip agent " + m.agent, text: m.label }), ago(m.last))));
+      h("span", { class: "chip agent " + m.agent, text: m.label }), ago(m.last))), HubLinks.session(m)));
     } else box.append(memoryItem(m, withStore));
   }
 }
 
 function readerWelcome() {
   const o = state.overview;
+  const project = !state.query && o.stores.find(s => s.label === state.store);
+  if (project) {
+    const path = project.real || project.dir;
+    $("#reader").replaceChildren(h("div", {class:"inner empty"},
+      h("h1", {text:storeName(project.label)}),
+      h("p", {}, plural(project.memories.length, t("mémoire", "memory"), t("mémoires", "memories"))),
+      h("div", {class:"monitor-links"}, HubLinks.badge("store", project.label),
+        h("a", {class:"ghost", href:route("reseau", {store:project.label})}, t("Voir le réseau", "View network"))),
+      h("div", {class:"pathrow"}, h("code", {text:tilde(path)}), copyButton(path, t("Chemin", "Path")))));
+    return;
+  }
   $("#reader").replaceChildren(h("div", { class: "inner empty" },
     h("h1", { text: t("Une seule mémoire pour tous les agents", "One memory for every agent") }),
     h("p", { text: o.total + t(" mémoires dans ", " memories in ") + o.stores.length + t(" dossiers. Les fichiers restent là où chaque agent les écrit ; le hub les relie et les indexe.", " folders. The files stay where each agent writes them; the hub links and indexes them.") }),
@@ -258,6 +270,7 @@ async function openMemory(path) {
       m.desc && m.desc !== m.title ? h("p", { class: "desc", text: m.desc }) : null,
       h("div", { class: "meta" },
         store ? h("span", { class: "chip", text: store.label }) : null,
+        store && HubLinks.badge("store", store.label),
         m.type ? h("span", { class: "chip", text: typeName(m.type) }) : null,
         m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: t("notée par ", "noted by ") + agentName(m.author) }) : null,
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
@@ -274,6 +287,7 @@ function closeReader() { document.body.classList.remove("reading"); }
 
 let searchTimer = 0;
 function onSearch() {
+  if (currentView() === "memoires" && viewArgs().has("store")) history.replaceState(null, "", "#memoires");
   const q = $("#q").value.trim();
   state.query = q;
   clearTimeout(searchTimer);
@@ -295,17 +309,43 @@ function renderFilters() {
   const box = $("#act-filters");
   box.replaceChildren();
   for (const [key, label] of AGENTS) box.append(h("button", { class: "toggle", type: "button", "aria-pressed": String(state.agent === key),
-    onclick: () => { state.agent = key; renderFilters(); renderSessions(); } }, label));
+    onclick: () => { state.agent = key; history.replaceState(null, "", key === "tous" ? "#activite" : route("activite", {agent:key})); renderFilters(); renderSessions(); } }, label));
   box.append(h("span", { class: "sep" }));
   for (const d of [7, 14, 30]) box.append(h("button", { class: "toggle", type: "button", "aria-pressed": String(state.days === d),
     onclick: () => { state.days = d; loadSessions(); } }, d + t(" jours", " days")));
 }
 
 async function loadSessions() {
+  const box = $("#sessions"), args = viewArgs(), agent = args.get("agent"), id = args.get("id");
+  const current = location.hash, days = state.days;
+  if (id) {
+    // Exact lookup also reaches sessions outside the latest 80 results.
+    $("#act-filters").replaceChildren(h("a", {href:"#activite", class:"monitor-return"}, t("Toutes les sessions", "All sessions")));
+    box.replaceChildren(h("p", {class:"hint", text:t("Lecture de la session", "Reading the session")}));
+    $("#view-activite").scrollTop = 0;
+    try {
+      if (!Object.hasOwn(SERIES, agent)) throw new Error();
+      const s = await api("/api/session", {agent, id});
+      if (current !== location.hash) return;
+      const detail = h("div", {class:"detail"});
+      box.replaceChildren(h("article", {class:"card work-card"}, h("h2", {text:s.title}),
+        h("div", {class:"meta"}, h("span", {class:"chip agent " + agent, text:s.label}),
+          tilde(s.cwd), ago(s.last), HubLinks.session(s)), detail));
+      renderSessionDetail(s, detail);
+    } catch (e) {
+      if (current === location.hash) box.replaceChildren(h("p", {class:"empty",
+        text:t("Cette conversation n’est plus disponible.", "This conversation is no longer available.")}));
+    }
+    return;
+  }
+  state.agent = Object.hasOwn(SERIES, agent) ? agent : "tous";
   renderFilters();
-  $("#sessions").replaceChildren(h("div", { class: "empty", text: t("Lecture des historiques des agents", "Reading the agents' histories") }));
-  try { state.sessions = (await api("/api/sessions", { days: state.days })).sessions; renderSessions(); }
-  catch (e) { $("#sessions").replaceChildren(h("div", { class: "empty", text: e.message })); }
+  if (!state.sessions || !$(".session", box)) box.replaceChildren(h("div", { class:"empty", text:t("Lecture des historiques des agents", "Reading the agents' histories") }));
+  try {
+    const d = await api("/api/sessions", {days});
+    if (days !== state.days || currentView() !== "activite" || viewArgs().has("id")) return;
+    state.sessions = d.sessions; renderSessions();
+  } catch (e) { if (current === location.hash && days === state.days) box.replaceChildren(h("div", { class:"empty", text:e.message })); }
 }
 
 function renderSessions() {
@@ -321,7 +361,7 @@ function renderSessions() {
         h("span", {}, h("span", { class: "chip agent " + s.agent, text: s.label })),
         h("span", {}, h("span", { class: "ti", text: s.title }), h("span", { class: "cwd", text: tilde(s.cwd) })),
         h("span", { class: "when", text: ago(s.last) })),
-      detail);
+      HubLinks.session(s), detail);
     if (state.open[key]) fillSession(s, detail);
     card.append(item);
   }
@@ -338,19 +378,27 @@ function toggleSession(s, detail, item) {
 
 async function fillSession(s, detail) {
   detail.replaceChildren(h("p", { class: "hint", text: t("Lecture de la session", "Reading the session") }));
+  const key = s.agent + ":" + s.id;
+  detail.dataset.source = key;
   try {
     const d = await api("/api/session", { agent: s.agent, id: s.id });
-    const kids = [];
-    if (d.users.length) kids.push(h("h3", { text: t("Dernières demandes", "Latest requests") }), h("ol", {}, d.users.map(u => h("li", { text: u.text }))));
-    if (d.answer) kids.push(h("h3", { text: t("Dernière réponse de l'agent", "Latest answer from the agent") }), h("div", { class: "answer" }, markdown(d.answer)));
-    if (!d.users.length && !d.answer) kids.push(h("p", { class: "hint", text: t("Aucun échange lisible dans cette session.", "No readable exchange in this session.") }));
-    kids.push(h("h3", { text: t("Reprendre", "Resume") }),
-      h("div", { class: "cmd" }, h("code", { text: d.resume }), copyButton(d.resume, t("Commande", "Command"))),
-      h("div", { class: "cmd" }, h("code", { text: d.native }), copyButton(d.native, t("Commande", "Command"))));
-    if (d.artifacts && d.artifacts.length) kids.push(h("h3", { text: t("Documents de travail", "Working documents") }),
-      h("ol", {}, d.artifacts.map(a => h("li", {}, h("code", { text: tilde(a) })))));
-    detail.replaceChildren(...kids);
-  } catch (e) { detail.replaceChildren(h("p", { class: "hint", text: e.message })); }
+    if (detail.dataset.source === key) renderSessionDetail(d, detail);
+  } catch (e) { if (detail.dataset.source === key) detail.replaceChildren(h("p", { class: "hint", text: e.message })); }
+}
+
+function renderSessionDetail(d, detail) {
+  const kids = [];
+  if (d.users.length) kids.push(h("h3", { text: t("Dernières demandes", "Latest requests") }), h("ol", {}, d.users.map(u => h("li", { text: u.text }))));
+  if (d.answer) kids.push(h("h3", { text: t("Dernière réponse de l'agent", "Latest answer from the agent") }), h("div", { class: "answer" }, markdown(d.answer)));
+  if (!d.users.length && !d.answer) kids.push(h("p", { class: "hint", text: t("Aucun échange lisible dans cette session.", "No readable exchange in this session.") }));
+  kids.push(h("h3", { text: t("Reprendre", "Resume") }),
+    h("div", { class: "cmd" }, h("code", { text: d.resume }), copyButton(d.resume, t("Commande", "Command")),
+      Controls.resumeButton(d)),
+    d.native ? h("div", { class: "cmd" }, h("code", { text: d.native }), copyButton(d.native, t("Commande", "Command"))) :
+      h("p", {class:"hint"}, t("La reprise directe de cette conversation n’est pas disponible.", "Direct resume is unavailable for this conversation.")));
+  if (d.artifacts && d.artifacts.length) kids.push(h("h3", { text: t("Documents de travail", "Working documents") }),
+    h("ol", {}, d.artifacts.map(a => h("li", {}, h("code", { text: tilde(a) })))));
+  detail.replaceChildren(...kids);
 }
 
 // ───────── vues Agents et Relais ─────────
@@ -362,12 +410,13 @@ async function loadAgents() {
     setHealth(d.healthy);
     const stats = h("div", { class: "stats" }, d.activity.map(a => h("div", { class: "card stat" },
       h("div", { class: "k", text: a.agent }), h("div", { class: "v", text: String(a.count) }),
-      h("div", { class: "s", text: t("sessions sur 30 jours, dernière ", "sessions over 30 days, latest ") + ago(a.last) }))));
+      h("div", { class: "s", text: t("sessions sur 30 jours, dernière ", "sessions over 30 days, latest ") + ago(a.last) }),
+      HubLinks.badge("agent", agentKey(a.agent)))));
     const groups = [];
     for (const r of d.rows) { let g = groups.find(x => x.name === r.group); if (!g) groups.push(g = { name: r.group, rows: [] }); g.rows.push(r); }
     box.replaceChildren(stats, ...groups.map(g => h("div", { class: "card group" }, h("h2", { text: g.name }),
       g.rows.map(r => h("div", { class: "row" },
-        h("span", { class: "a", text: r.agent }), h("span", { class: "h", text: r.how }),
+        h("span", { class: "a" }, r.agent, ["Hermes", "OpenClaw"].includes(r.agent) && HubLinks.badge("agent", r.agent.toLowerCase())), h("span", { class: "h", text: r.how }),
         h("span", { class: "state " + (r.ok === true ? "ok" : r.ok === false ? "bad" : ""), text: r.state }),
         h("code", { text: tilde(r.path) }))))),
       h("p", { class: "hint" }, t("Pour remettre un branchement en place : ", "To restore a connection: "), h("code", { text: "mem install" }),
@@ -391,7 +440,8 @@ async function loadRelais() {
       return;
     }
     box.replaceChildren(h("div", { class: "card" }, d.notes.map(n => h("div", { class: "note" },
-      h("div", { class: "meta" }, h("span", { class: "chip agent " + n.agent.toLowerCase().split(" ")[0], text: n.agent }), h("span", { text: ago(n.ts) }), n.session && h("code", { text: n.session.slice(0,8) })),
+      h("div", { class: "meta" }, h("span", { class: "chip agent " + n.agent.toLowerCase().split(" ")[0], text: n.agent }), h("span", { text: ago(n.ts) }), n.session && h("code", { text: n.session.slice(0,8) }),
+        HubLinks.session({agent:agentKey(n.agent), id:n.session})),
       h("div", { class: "w", text: tilde(n.where) }), h("p", { text: n.text })))));
   } catch (e) { box.replaceChildren(h("div", { class: "empty", text: e.message })); }
 }
@@ -401,6 +451,7 @@ async function loadRelais() {
 const TYPE_LABEL = { project: t("Projet", "Project"), feedback: t("Consigne de travail", "Working instruction"), reference: t("Référence", "Reference"), user: t("Profil", "Profile"), "": t("Sans type", "No type") };
 function typeName(k) { return TYPE_LABEL[k] ? TYPE_LABEL[k].toLowerCase() : k; }
 function agentName(k) { const a = AGENTS.find(([key]) => key === String(k).toLowerCase()); return a ? a[1] : k; }
+function agentKey(label) { return AGENTS.find(([, name]) => name === label)?.[0] || label.toLowerCase(); }
 const SERIES = { claude: "s1", codex: "s2", agy: "s3", grok: "s4", gemini: "s5" };   // la couleur suit l'agent, jamais son rang
 const DAY = 86400;
 
@@ -412,7 +463,27 @@ function tile(label, value, sub) {
 function shortDay(iso) { const d = new Date(iso + "T12:00:00"); return d.getDate() + " " + d.toLocaleDateString(LOCALE, { month: "short" }).replace(".", ""); }
 function longDay(iso) { return new Date(iso + "T12:00:00").toLocaleDateString(LOCALE, { weekday: "long", day: "numeric", month: "long" }); }
 
-function showStore(label) { state.store = label; state.query = ""; $("#q").value = ""; state.results = null; location.hash = "#memoires"; renderStores(); renderList(); }
+function showStore(label) {
+  const target = route("memoires", {store:label});
+  if (location.hash !== target) location.hash = target;
+  else selectStore(label);
+}
+
+function selectStore(label) {
+  if (!state.overview) return;
+  if (state.store === label && !state.query && state.mem &&
+      state.overview.stores.some(s => s.label === label && s.memories.some(m => m.path === state.mem))) return;
+  const found = label === "tous" || state.overview.stores.some(s => s.label === label);
+  state.store = found ? label : "tous";
+  if (!found) toast(t("Dossier introuvable.", "Folder unavailable."));
+  state.query = ""; $("#q").value = ""; state.results = null;
+  clearTimeout(searchTimer);
+  closeReader();
+  state.mem = null;
+  renderStores(); renderList(); readerWelcome();
+  $("#list").scrollTop = $("#view-memoires").scrollTop = 0;
+  $("#stores [aria-pressed=true]")?.scrollIntoView({block:"nearest", inline:"nearest"});
+}
 
 function renderMemoryCharts() {
   if (!state.overview) return;
@@ -511,6 +582,7 @@ function renderNetFilters() {
 function renderAgentNetwork() {
   const d = state.net;
   if (!d) return;
+  HubLinks.network();
   const fmt = HubCharts.fmt, active = d.agents.filter(a => a.sessions > 0);
   const label = Object.fromEntries(d.agents.map(a => [a.key, a.label]));
   const nodes = [], links = [];
@@ -563,7 +635,12 @@ function renderMemoryNetwork() {
   pick.replaceChildren(h("option", { value: "tous" }, t("Tous les dossiers (", "All folders (") + m.nodes.length + ")"),
     ...m.stores.slice().sort((a, b) => storeName(a.label).localeCompare(storeName(b.label), "fr")).map(s => h("option", { value: s.label }, storeName(s.label) + " (" + s.count + ")")));
   pick.value = sel;
-  pick.onchange = () => { state.netStore = pick.value; renderMemoryNetwork(); };
+  pick.onchange = () => {
+    state.netStore = pick.value;
+    history.replaceState(null, "", pick.value === "tous" ? "#reseau" : route("reseau", {store:pick.value}));
+    renderMemoryNetwork();
+  };
+  $("#net-scope").replaceChildren(...(sel === "tous" ? [] : [HubLinks.badge("store", sel)]));
 
   const mems = m.nodes.filter(n => sel === "tous" || n.store === sel), ids = new Set(mems.map(n => n.id));
   const byId = new Map(m.nodes.map(n => [n.id, n]));
@@ -624,7 +701,12 @@ async function loadReseau(quiet) {
   if (!quiet) { renderNetFilters(); for (const id of boxes) $(id).style.opacity = state.net ? "0.5" : ""; }
   try {
     const days = state.netDays, d = await api("/api/network", { days: days }), sig = JSON.stringify(d);
-    if (days === state.netDays && !(quiet && sig === state.netSig)) { state.net = d; state.netSig = sig; renderAgentNetwork(); renderMemoryNetwork(); }
+    if (days === state.netDays && !(quiet && sig === state.netSig)) {
+      state.net = d; state.netSig = sig; renderAgentNetwork(); renderMemoryNetwork();
+      if (!quiet && currentView() === "reseau" && viewArgs().get("store") === state.netStore) {
+        $("#net-store").scrollIntoView({block:"center"});
+      }
+    }
   } catch (e) { if (!quiet) $("#ch-net-agents").replaceChildren(h("div", { class: "chartempty", text: e.message })); }
   if (!quiet) for (const id of boxes) $(id).style.opacity = "";
 }
@@ -646,7 +728,7 @@ function threadCard(row) {
     h("li",{},h("button",{class:"ghost",type:"button",title:s.title,onclick:()=>{
       sources.hidden = false;
       fillSession(s, sources);
-    }},h("span",{class:"chip agent "+s.agent,text:agentName(s.agent)}), " ",s.id.slice(0,8)))));
+    }},h("span",{class:"chip agent "+s.agent,text:agentName(s.agent)}), " ",s.id.slice(0,8)), HubLinks.session(s))));
   const data = h("dl");
   for (const [key,label] of Object.entries(fieldLabels)) {
     const entries = row.fields[key] || [];
@@ -669,9 +751,17 @@ function threadCard(row) {
 }
 
 async function loadWork() {
-  const box = $("#work");
+  const box = $("#work"), routeKey = location.hash, focus = viewArgs().get("thread");
   try {
     const {threads} = await api("/api/work");
+    if (routeKey !== location.hash) return;
+    if (focus) {
+      $("#work-filters").replaceChildren(h("a", {class:"monitor-return",href:"#fils"}, t("Tous les fils", "All threads")));
+      const row = threads.find(r => r.key === focus);
+      box.replaceChildren(row ? threadCard(row) : h("p", {class:"empty", text:t("Ce fil n’est plus disponible.", "This thread is no longer available.")}));
+      $("#view-fils").scrollTop = 0;
+      return;
+    }
     const order = Object.keys(statuses);
     threads.sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status));
     const render = () => {
@@ -686,7 +776,7 @@ async function loadWork() {
         !threads.length ? h("p",{},h("code",{text:"mem thread app --link ID"})) : null));
     };
     render();
-  } catch(e) {box.textContent = e.message;}
+  } catch(e) {if (routeKey === location.hash) box.textContent = e.message;}
 }
 
 async function loadAudit() {
@@ -696,6 +786,7 @@ async function loadAudit() {
     broken:t("Renvois sans cible","Broken links"), ambiguous:t("Renvois ambigus","Ambiguous links")};
   try {
     const {items} = await api("/api/audit");
+    const folders = new Map((state.overview?.stores || []).flatMap(s => s.memories.map(m => [m.path, s.label])));
     const link = path => h("button",{type:"button",class:"reference",title:tilde(path),onclick:()=>openMemory(path),
       text:path.split(/[\\/]/).pop()});
     box.replaceChildren();
@@ -704,6 +795,8 @@ async function loadAudit() {
       if (!group.length) continue;
       box.append(h("section",{class:"card work-card"},h("h2",{text:label+" · "+group.length}),
         group.map(item=>h("div",{class:"finding"},link(item.path),item.other?link(item.other):null,
+          HubLinks.badge("store", folders.get(item.path)),
+          item.other && folders.get(item.other) !== folders.get(item.path) && HubLinks.badge("store", folders.get(item.other)),
           h("span",{text:item.detail||""})))));
     }
     if (!items.length) box.append(h("div",{class:"card empty",text:t("Aucun signalement.","Nothing to review.")}));
@@ -735,23 +828,151 @@ function versionPanel(memory) {
   return panel;
 }
 
-const VIEWS = ["fils", "qualite", "apercu", "reseau", "memoires", "activite", "agents", "relais"];
-function currentView() { const v = location.hash.replace("#", ""); return VIEWS.includes(v) ? v : "apercu"; }
+const VIEWS = ["fils", "qualite", "apercu", "direct", "reseau", "memoires", "activite", "agents", "relais"];
+function currentView() { const v = location.hash.slice(1).split("?")[0]; return VIEWS.includes(v) ? v : "apercu"; }
+function viewArgs() { return new URLSearchParams(location.hash.split("?")[1] || ""); }
+function route(view, params) { return "#" + view + "?" + new URLSearchParams(params); }
+
+// Les vues historiques conservent leurs propres filtres et leur défilement.
+// Un seul relevé léger alimente leurs liens, sans recharger les conversations.
+const HubLinks = (() => {
+  const index = new Map();
+  let loading = false, lastRead = 0, timer;
+  const sessionKey = (agent, sid) => agent + ":" + sid;
+  function indexGroup(field, value, g) {
+    if (!value) return;
+    const key = field + ":" + value;
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(g);
+  }
+  function decorate(a) {
+    const {field, key, prefix} = a.dataset;
+    const matches = index.get(field + ":" + key);
+    a.hidden = !matches;
+    if (!matches) { a.removeAttribute("href"); return; }
+    const g = matches[0], single = matches.length === 1;
+    const params = single ? {pid:g.pid, start:g.start} : field === "sid" ? {sid:g.sid} : {[field]:key};
+    a.href = route("direct", params);
+    a.title = (single ? [agentName(g.agent), g.title, Live.memory(g.rss)].filter(Boolean).join(" · ")
+      : plural(matches.length, t("session", "session"), t("sessions", "sessions")));
+    const label = prefix || (field === "sid" && single ? t("En direct", "Live") : matches.length + t(" en direct", " live"));
+    if (a.textContent !== label) a.textContent = label;
+    a.setAttribute("aria-label", label + " · " + a.title);
+  }
+  function badge(field, key, prefix) {
+    if (!key) return null;
+    const a = h("a", {class:"monitor-badge", "data-field":field, "data-key":key, "data-prefix":prefix});
+    decorate(a);
+    return a;
+  }
+  function session(s) { return s.id && s.agent ? badge("sid", sessionKey(s.agent, s.id)) : null; }
+  function links(g) {
+    const nav = h("div", {class:"monitor-links"});
+    const link = (label, view, params) => nav.append(h("a", {class:"ghost", href:route(view, params)}, label));
+    if (g.session && g.sid) link(t("Conversation", "Conversation"), "activite", {agent:g.agent, id:g.sid});
+    else if (Object.hasOwn(SERIES, g.agent)) link(t("Activité · ", "Activity · ") + agentName(g.agent), "activite", {agent:g.agent});
+    if (g.thread?.key) link(t("Fil · ", "Thread · ") + g.thread.name, "fils", {thread:g.thread.key});
+    if (g.store) {
+      link(t("Mémoires", "Memories"), "memoires", {store:g.store});
+      link(t("Réseau", "Network"), "reseau", {store:g.store});
+    }
+    return nav.childElementCount ? nav : null;
+  }
+  function network() {
+    const box = $("#net-now");
+    const links = [];
+    for (const f of state.net?.folders || []) {
+      const matches = index.get("cwd:" + f.path);
+      if (!matches) continue;
+      // Never infer a match from a folder name or put an absolute path in the URL.
+      if (f.store && matches.every(g => g.store === f.store)) links.push(badge("store", f.store, tilde(f.path)));
+      else for (const g of matches) links.push(badge("pid", g.pid + "-" + g.start,
+        tilde(f.path) + (matches.length > 1 ? " · PID " + g.pid : "")));
+    }
+    const key = JSON.stringify(links.map(a => [a.dataset.key, a.textContent]));
+    if (key === box.dataset.key) return;
+    box.dataset.key = key;
+    box.hidden = !links.length;
+    box.replaceChildren(h("strong", {}, t("Dossiers en direct", "Live folders")), ...links);
+  }
+  function update(data) {
+    lastRead = Date.now();
+    const ready = data?.supported && data.running && data.ts && lastRead / 1000 - data.ts <= Math.max(60, data.interval * 3);
+    const groups = ready ? data.groups.filter(g => g.kind === "agent") : [];
+    index.clear();
+    for (const g of groups) {
+      indexGroup("agent", g.agent, g);
+      if (g.sid && g.session) indexGroup("sid", sessionKey(g.agent, g.sid), g);
+      indexGroup("pid", g.pid + "-" + g.start, g);
+      indexGroup("store", g.store, g);
+      indexGroup("cwd", g.cwd, g);
+    }
+    for (const a of document.querySelectorAll("a.monitor-badge")) decorate(a);
+    network();
+    const count = $("#nav-now"), banner = $("#ov-now");
+    const total = plural(groups.length, t("session ouverte", "open session"), t("sessions ouvertes", "open sessions"));
+    const system = data?.system;
+    const warning = ready && ["warn","critical"].includes(system.pressure);
+    const pressure = ready ? t("Pression mémoire ", "Memory pressure · ") + Live.pressure(system.pressure).toLowerCase() : "";
+    banner.classList.toggle("normal", !!ready && system.pressure === "normal");
+    count.hidden = !ready;
+    count.classList.toggle("warning", !!warning);
+    count.textContent = String(groups.length);
+    const unavailable = !data || data.enabled ? t("Relevé indisponible", "Sample unavailable") :
+      data.supported ? t("Suivi désactivé", "Monitoring off") : t("Suivi non disponible", "Monitoring unavailable");
+    count.parentNode.title = ready ? total + " · " + pressure : unavailable;
+    count.parentNode.setAttribute("aria-label", t("En direct", "Live") + " · " + count.parentNode.title);
+    banner.hidden = false;
+    banner.classList.toggle("warning", !!warning);
+    const metric = (name, value) => h("span", {}, name, " ", h("strong", {}, value));
+    banner.replaceChildren(h("span", {class:"monitor-title"}, t("En direct", "Live")),
+      ...(ready ? [h("strong", {}, total), metric(t("Processeur", "CPU"), Live.cpu(system.cpu)), metric(t("Mémoire", "Memory"), Live.memory(system.ram_used)),
+        metric(t("Sur disque", "Swap"), Live.memory(system.swap_used)), h("span", {class:"monitor-pressure"}, pressure)]
+        : [h("span", {}, unavailable)]),
+      h("span", {class:"monitor-more"}, t("Voir le suivi →", "View monitor →")));
+  }
+  async function refresh() {
+    clearTimeout(timer);
+    if (loading || document.hidden || currentView() === "direct") return;
+    const remaining = 15000 - (Date.now() - lastRead);
+    if (remaining > 0 && remaining <= 15000) { timer = setTimeout(refresh, remaining); return; }
+    loading = true;
+    const before = lastRead;
+    try {
+      const d = await api("/api/monitor", {brief:1});
+      if (lastRead === before && currentView() !== "direct") update(d);
+    } catch (e) {
+      if (lastRead === before && currentView() !== "direct") update(null);
+    } finally { loading = false; timer = setTimeout(refresh, 15000); }
+  }
+  return {badge, session, links, network, update, refresh};
+})();
 
 function showView() {
-  const v = currentView();
+  const v = currentView(), args = viewArgs();
   for (const name of VIEWS) $("#view-" + name).hidden = name !== v;
   for (const a of document.querySelectorAll(".tabs a")) {
-    if (a.dataset.view === v) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    if (a.dataset.view === v) {
+      a.setAttribute("aria-current", "page");
+      a.scrollIntoView({block:"nearest", inline:"nearest"});
+    } else a.removeAttribute("aria-current");
   }
-  if (v !== "memoires") closeReader();
+  if (v === "direct") {
+    HubLinks.refresh();
+    const pid = Number(args.get("pid")), start = Number(args.get("start"));
+    if (Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(start) && start > 0) return Live.focus(pid, start);
+    for (const field of ["agent","sid","store"]) if (args.get(field)) return Live.filter(field, args.get(field));
+    return Live.load();
+  }
+  if (v === "memoires" && args.has("store")) selectStore(args.get("store"));
   if (v === "fils") loadWork();
   if (v === "qualite") loadAudit();
   if (v === "apercu") loadApercu();
-  if (v === "reseau") loadReseau();
+  if (v === "reseau") { state.netStore = args.get("store") || "tous"; loadReseau(); }
   if (v === "activite") loadSessions();
   if (v === "agents") loadAgents();
   if (v === "relais") loadRelais();
+  HubLinks.refresh();
 }
 
 async function loadOverview() {
@@ -760,15 +981,18 @@ async function loadOverview() {
   $("#counts").textContent = state.overview.total + t(" mémoires, ", " memories, ") + state.overview.stores.length + t(" dossiers", " folders");
   if (state.store !== "tous" && !state.overview.stores.some(s => s.label === state.store)) state.store = "tous";
   renderStores(); renderList();
-  if (!state.mem) readerWelcome();
+  if (!state.mem && !(state.query && $("#reader .detail"))) readerWelcome();
 }
 
 async function refreshAll(announce) {
+  const initial = location.hash;
+  if (currentView() === "direct") showView();
   try {
     await loadOverview();
-    if (state.query) onSearch();
+    if (location.hash !== initial) return;
     const v = currentView();
-    if (v === "fils") loadWork(); else if (v === "qualite") loadAudit(); else if (v === "apercu") { if (!$("#view-apercu").hidden) loadApercu(); } else if (v === "reseau") loadReseau(); else if (v === "activite") loadSessions(); else if (v === "agents") loadAgents(); else if (v === "relais") loadRelais();
+    if (v === "memoires" && state.query && !viewArgs().has("store")) onSearch();
+    if (v !== "direct") showView();
     if (v !== "agents") api("/api/agents").then(d => setHealth(d.healthy)).catch(() => {});
     if (announce) toast(t("Hub relu", "Hub reloaded"));
   } catch (e) {
@@ -780,8 +1004,10 @@ async function refreshAll(announce) {
 $("#q").addEventListener("input", onSearch);
 $("#refresh").addEventListener("click", () => refreshAll(true));
 window.addEventListener("hashchange", showView);
+document.addEventListener("visibilitychange", HubLinks.refresh);
 window.addEventListener("focus", () => {  // au retour sur l'onglet : relire le hub sans déranger la lecture en cours
-  loadOverview().catch(() => {});
+  if (!["apercu", "reseau"].includes(currentView())) loadOverview().catch(() => {});
+  HubLinks.refresh();
   api("/api/agents").then(d => setHealth(d.healthy)).catch(() => {});
 });
 // Mise à jour automatique des graphes (Aperçu et Réseau) : au retour sur l'onglet, puis toutes les minutes tant que la page est visible.
@@ -809,7 +1035,7 @@ window.addEventListener("resize", () => {  // les graphes se redessinent à la l
     else if (currentView() === "reseau") { renderAgentNetwork(); renderMemoryNetwork(); } }, 150);
 });
 document.addEventListener("keydown", e => {
-  if (e.key === "/" && document.activeElement !== $("#q") && !e.metaKey && !e.ctrlKey) { e.preventDefault(); $("#q").focus(); }
+  if (e.key === "/" && !e.target.matches("input, textarea, select") && !e.metaKey && !e.ctrlKey) { e.preventDefault(); $("#q").focus(); }
   else if (e.key === "Escape") {
     if (document.activeElement === $("#q") && $("#q").value) { $("#q").value = ""; onSearch(); }
     else closeReader();
@@ -817,4 +1043,4 @@ document.addEventListener("keydown", e => {
 });
 
 $("#q").value = "";
-refreshAll(false).then(showView);
+refreshAll(false);

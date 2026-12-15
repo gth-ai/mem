@@ -166,6 +166,9 @@ def main():
                 with urllib.request.urlopen(url, timeout=5) as res:
                     return json.load(res)
 
+            monitor = api("monitor")
+            check("reading live view keeps monitoring opt-in", monitor["enabled"] is False
+                  and monitor["groups"] == [] and monitor["history"] == [])
             work = api("work")["threads"]
             check("hub shows named cross-agent work", any(len(x["sessions"]) == 3 for x in work))
             flags = api("audit")["items"]
