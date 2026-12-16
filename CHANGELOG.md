@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
 - Monitor local agent processes on macOS and Linux with `mem monitor` or **Live** in `mem ui`. Optional sampling every 15 seconds tracks CPU, memory, child processes and alerts with a rolling 24-hour history excluded from sync.
 - Open the matching conversation, thread, memories or network from **Live**. Follow live badges back to the session or filtered list. The hub shows CPU as a share of the machine. CLI process and group percentages use 100% per logical core.

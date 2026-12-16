@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from memlib import threads, retrieval, history, quality, exchange, locking
 from functools import lru_cache
 
-RELEASE = "2.0.0"
+RELEASE = "2.1.0"
 VERSION = "4"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
