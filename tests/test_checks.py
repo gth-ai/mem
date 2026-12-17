@@ -7,6 +7,8 @@ import shutil
 import sys
 import unicodedata
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_mem import CLI, Sandbox
 
@@ -153,6 +155,25 @@ class BeforeUse(Sandbox):
         evidence.unlink()
         self.mem("check", "limit", "--use", "publish", "--target", "staging", *compare, code=1)
         self.assertEqual(self.check()["reason"], "evidence")
+
+    def test_file_clocks_are_stable_per_interface(self):
+        path = self.project / "source"
+        path.write_bytes(b"test")
+        st = path.lstat()
+        def sample(clock, ino=st.st_ino):
+            return SimpleNamespace(st_dev=st.st_dev, st_ino=ino, st_mode=st.st_mode, st_size=st.st_size,
+                                   st_mtime_ns=st.st_mtime_ns, st_ctime_ns=clock)
+
+        def digest():
+            return checks.file_revision(path, lambda fr, en: en)
+
+        with patch.object(checks.os, "fstat", return_value=sample(1)):
+            self.assertEqual(digest(), "sha256:" + hashlib.sha256(b"test").hexdigest())
+        for values in ([sample(1), sample(2)], [sample(1, st.st_ino + 1)]):
+            with patch.object(checks.os, "fstat", side_effect=values), self.assertRaises(ValueError):
+                digest()
+        with patch.object(checks.os, "lstat", side_effect=[sample(1), sample(2)]), self.assertRaises(ValueError):
+            digest()
 
     def test_no_device_link_or_oversize_evidence(self):
         path = self.project / "oversize"

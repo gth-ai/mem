@@ -18,16 +18,21 @@ def file_revision(path, L):
     def signature(st):
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
             raise ValueError
-        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        # Compare each clock through the same interface before and after reading.
+        # On Windows, path and handle queries can expose different ctime values.
+        identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        return identity, st.st_ctime_ns
 
     try:
-        before = signature(os.lstat(path))
+        initial = os.lstat(path)
+        before = signature(initial)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(path, flags), "rb") as stream:
-            if signature(os.fstat(stream.fileno())) != before:
+            opened = signature(os.fstat(stream.fileno()))
+            if opened[0] != before[0]:
                 raise ValueError
             data = stream.read(MAX_BYTES + 1)
-            if len(data) != before[2] or signature(os.fstat(stream.fileno())) != before:
+            if len(data) != initial.st_size or signature(os.fstat(stream.fileno())) != opened:
                 raise ValueError
         if signature(os.lstat(path)) != before:
             raise ValueError
