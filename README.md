@@ -37,11 +37,11 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
-## New in v2.3.0
+## New in v2.4.0
 
-Switch agents with `mem resume --brief`. The same short handover appears at startup when a recent session is available. It includes a command for the selected conversation and flags missing detail. No named thread or extra model is required.
+Open a memory in **Review** or **Memories** and choose **Review memory** to verify it, dispute it, retire it or point to a replacement. A thread linked with `--decision-ref` follows that correction the next time an agent reads it. Use `mem resume --brief` for a short handover with a link to the source.
 
-**[v2.3.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
+**[v2.4.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
 
 ## Follow a task across agents
 
@@ -128,6 +128,7 @@ Running `mem install` again is safe: it only adds what is missing and updates wh
 
 ```
 mem                     context of the current folder (memories + latest work by any agent)
+mem resume --brief      short handover and source, no thread required
 mem resume              print the context another agent left here (one thread at a time)
 mem search <words>      search every memory of every project
 mem show <name>         read a memory
@@ -136,6 +137,8 @@ mem handoff "<state, next step, blockers>"                  leave a note before 
 mem thread              list named project threads
 mem resume --thread NAME      show a checkpoint and its latest linked session
 mem search --sessions WORDS   also search recent conversations
+mem review NAME --state disputed   dispute a note
+mem thread THREAD --decision-ref NAME   follow a decision
 mem audit               list memories to review
 mem history NAME        show versions
 mem restore NAME VERSION      preview a restore
@@ -173,7 +176,7 @@ Latest answer from the agent:
 - yesterday 17:01 · Codex · “Review the auth module before the release” · id 96a94cb2
 ```
 
-In practice the agents run these commands themselves: the instruction block tells them to look at the memory before assuming anything, to run `mem resume` when you say "continue" or come from another agent, and to save durable facts with `mem add`. `mem add` refuses text that looks like a secret (keys, tokens): the memory holds where to find a secret, never the secret.
+In practice the agents run these commands themselves: the instruction block tells them to look at the memory before assuming anything, to reuse relevant context and request `mem resume --brief` when more detail is needed, and to save durable facts with `mem add`. `mem add` refuses text that looks like a secret (keys, tokens): the memory holds where to find a secret, never the secret.
 
 ## Live sessions
 
@@ -247,7 +250,7 @@ Optional key: `"no_em_dash": true` replaces em dashes with colons in the notes `
 
 ## The page
 
-`mem ui` serves the hub on `http://127.0.0.1:7717/` by default. It listens on loopback and accepts `127.0.0.1` and `localhost`. Use it on a trusted machine as there is no separate login. Memories are read-only in the hub. Local controls require a same-origin request, a preview and a one-time confirmation within 90 seconds. The server chooses the command and working directory. `mem ui --stop` stops the page and disables automatic startup by agent hooks until you run `mem ui` again.
+`mem ui` serves the hub on `http://127.0.0.1:7717/` by default. It listens on loopback and accepts `127.0.0.1` and `localhost`. Use it on a trusted machine as there is no separate login. You can review a project memory after previewing and confirming the change. The server checks the origin and revision. Session controls require a same-origin request, a preview and a one-time confirmation within 90 seconds. The server chooses the command and working directory. `mem ui --stop` stops the page and disables automatic startup by agent hooks until you run `mem ui` again.
 
 ## Status
 

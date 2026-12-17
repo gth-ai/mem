@@ -10,7 +10,7 @@ import re
 
 KINDS = ("observation", "hypothesis", "decision")
 STATES = ("unverified", "verified", "disputed", "retired", "superseded")
-_PUBLIC = ("kind", "state", "source", "verified_on", "expires", "replacement", "memory_id", "replacement_id")
+_PUBLIC = ("kind", "state", "source", "verified_on", "expires", "replacement", "memory_id", "replacement_id", "replacement_hash")
 _ROOT = ("name", "title", "description")
 _FIELDS = _ROOT + ("type", "author", "auteur", "date") + _PUBLIC + ("verified_hash",)
 _SIGNED = _ROOT + ("type", "kind", "source", "verified_on", "expires")
@@ -117,6 +117,9 @@ def _validate(meta, L):
     for key in ("memory_id", "replacement_id"):
         if meta.get(key) and not _UUID.fullmatch(meta[key]):
             raise ValueError(L("Identifiant de mémoire invalide.", "Invalid memory ID."))
+    revision = meta.get("replacement_hash")
+    if revision and (not meta.get("replacement_id") or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+        raise ValueError(L("Version de remplacement invalide.", "Invalid replacement revision."))
     target = meta.get("replacement", "")
     if (state == "superseded") != bool(target) or (meta.get("replacement_id") and not target) or (
             target and (target.startswith(".") or re.search(r'[\\/:*?"<>|]', target))):
@@ -168,7 +171,7 @@ def render(original, fields, body=None, L=_english):
     elif "state" in changes:
         changes.update(verified_on="", verified_hash="")
     if "state" in changes and changes["state"] != "superseded":
-        changes.update(replacement="", replacement_id="")
+        changes.update(replacement="", replacement_id="", replacement_hash="")
     _validate({**meta, **changes}, L)
 
     # Insert children immediately below their parent, before any unrelated nesting.

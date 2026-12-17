@@ -37,11 +37,11 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.3.0
+## Nouveautés de la v2.4.0
 
-Passe d’un agent à l’autre avec `mem resume --brief`. Le même relais court apparaît au démarrage quand une session récente est disponible. Il donne la commande pour retrouver la conversation choisie et signale les détails manquants. Aucun fil nommé ni modèle supplémentaire à configurer.
+Depuis **Qualité** ou **Mémoires**, ouvre une fiche et choisis **Réviser la fiche** pour la vérifier, la contester, la retirer ou indiquer celle qui la remplace. Un fil lié avec `--decision-ref` suit cette correction à la prochaine lecture. La commande `mem resume --brief` donne un relais court avec accès à la source.
 
-**[Guide v2.3.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
+**[Guide v2.4.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 
@@ -128,6 +128,7 @@ Relancer `mem install` est sans danger : la commande n'ajoute que ce qui manque 
 
 ```
 mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
+mem resume --brief      reprise courte et source, sans fil obligatoire
 mem resume              afficher le contexte laissé ici par un autre agent (un fil à la fois)
 mem search <mots>       chercher dans toutes les mémoires de tous les projets
 mem show <nom>          lire une mémoire
@@ -136,6 +137,8 @@ mem handoff "<état, prochaine étape, points bloquants>"     laisser une note a
 mem thread              lister les fils nommés du projet
 mem resume --thread NOM afficher la fiche et la dernière conversation liée
 mem search --sessions MOTS    chercher aussi dans les conversations
+mem review NOM --state disputed     contester une fiche
+mem thread FIL --decision-ref NOM   suivre une décision
 mem audit               repérer les fiches à vérifier
 mem history NOM         afficher les versions
 mem restore NOM VERSION prévisualiser la restauration
@@ -173,7 +176,7 @@ Dernière réponse de l'agent :
 - hier 17:01 · Codex · « Relis le module d'authentification avant la sortie » · id 96a94cb2
 ```
 
-En pratique, ce sont les agents qui lancent ces commandes : le bloc de consignes leur dit de consulter la mémoire avant de supposer quoi que ce soit, de lancer `mem resume` quand on dit « continue » ou qu'on arrive d'un autre agent, et de noter les faits durables avec `mem add`. `mem add` refuse un texte qui ressemble à un secret (clé, jeton) : la mémoire dit où trouver un secret, jamais le secret lui-même.
+En pratique, ce sont les agents qui lancent ces commandes : le bloc de consignes leur dit de consulter la mémoire avant de supposer quoi que ce soit, de réutiliser le contexte pertinent et de lancer `mem resume --brief` si besoin, et de noter les faits durables avec `mem add`. `mem add` refuse un texte qui ressemble à un secret (clé, jeton) : la mémoire dit où trouver un secret, jamais le secret lui-même.
 
 ## Sessions en direct
 
@@ -247,7 +250,7 @@ Clé facultative : `"no_em_dash": true` remplace les tirets cadratins par des de
 
 ## La page
 
-`mem ui` sert le hub sur `http://127.0.0.1:7717/` par défaut. Le serveur écoute uniquement sur cette machine et accepte `127.0.0.1` et `localhost`. Utilise-le sur une machine de confiance car il n’y a pas d’authentification séparée. Les mémoires restent en lecture seule dans le hub. Les commandes locales exigent une requête de même origine, un aperçu et une confirmation à usage unique sous 90 secondes. Le serveur choisit la commande et le dossier de travail. `mem ui --stop` arrête le serveur web et désactive sa relance par les hooks jusqu’au prochain `mem ui`.
+`mem ui` sert le hub sur `http://127.0.0.1:7717/` par défaut. Le serveur écoute uniquement sur cette machine et accepte `127.0.0.1` et `localhost`. Utilise-le sur une machine de confiance car il n’y a pas d’authentification séparée. Tu peux réviser une mémoire de projet après aperçu et confirmation. Le serveur contrôle l’origine et la version. Les commandes de session exigent une requête de même origine, un aperçu et une confirmation à usage unique sous 90 secondes. Le serveur choisit la commande et le dossier de travail. `mem ui --stop` arrête le serveur web et désactive sa relance par les hooks jusqu’au prochain `mem ui`.
 
 ## État
 

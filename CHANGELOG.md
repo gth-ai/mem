@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0
+
+- Review project memories from the local hub or with `mem review`. Verify, dispute, retire and replace notes with revision history and stale-write checks.
+- Link decisions using `--decision-ref`. Short handovers and thread summaries follow replacements within the project and flag missing, changed, ambiguous or disputed references.
+- Warn readers about affected Markdown links. Preserve transcripts, free-text checkpoints and prior revisions. Sync referenced notes explicitly when moving between machines.
+
 ## 2.3.0
 
 - Pick up a single session with `mem resume --brief` or the local MCP resume tool. Named threads are optional.

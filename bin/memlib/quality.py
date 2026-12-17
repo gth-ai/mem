@@ -42,6 +42,8 @@ def audit(stores, parse, days=180, scope=None):
                 continue
             review = m.get("qualification", {})
             state = review.get("state")
+            if review.get("notice") and (state != "superseded" or not review.get("target")):
+                rows.append(dict(kind="correction", path=path, detail=review["notice"]))
             if state in ("changed", "expired", "disputed", "invalid"):
                 rows.append(dict(kind="qualification", path=path, detail=state))
             if age >= days and state not in ("retired", "superseded", "expired"):

@@ -21,11 +21,11 @@ import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from memlib import threads, retrieval, history, quality, exchange, locking, qualification
+from memlib import threads, retrieval, history, quality, exchange, locking, qualification, corrections
 from functools import lru_cache
 
-RELEASE = "2.3.0"
-VERSION = "5"  # version of the managed instructions
+RELEASE = "2.4.0"
+VERSION = "6"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -414,7 +414,7 @@ def detect_agent():
 
 # ───────────────────────── mémoires ─────────────────────────
 
-def parse_memory(path):
+def raw_memory(path):
     text = read_text(path)
     meta, body = qualification.split(text)
     review = qualification.inspect(text, parsed=(meta, body))
@@ -432,8 +432,107 @@ def parse_memory(path):
                 break
     return {
         "path": path, "stem": stem, "title": title, "desc": one_line(desc or "", 180),
+        "claim": one_line(desc or title, sys.maxsize),
         "type": meta.get("type", ""), "text": text, "body": body, "qualification": review,
     }
+
+
+def reviewable(path):
+    folder = os.path.dirname(path)
+    return (os.path.dirname(os.path.dirname(folder)) == CLAUDE_PROJECTS
+            and os.path.basename(folder) == "memory" and os.path.isfile(path)
+            and not any(is_link(p) for p in (path, folder, os.path.dirname(folder),
+                                             os.path.join(folder, "MEMORY.md"))))
+
+
+@lru_cache(maxsize=16)
+def catalog(folder):
+    # Reset on every API request, mutation and MCP call. Never cache across users or revisions.
+    paths = (os.path.join(folder, f) for f in md_files(folder))
+    return corrections.Catalog((raw_memory(p) for p in paths if reviewable(p)), L)
+
+
+def managed_note(folder, name):
+    c = catalog(folder)
+    m = c.unique(name)
+    if not m or not c.identifiable(m):
+        raise ValueError(L("Fiche absente ou ambiguë dans ce dossier.", "Missing or ambiguous memory in this folder."))
+    return m
+
+
+def ensure_identity(m):
+    if not m["qualification"]["memory_id"]:
+        from uuid import uuid4
+        text = qualification.render(m["text"], {"memory_id": uuid4().hex}, L=L)
+        path = m["path"]
+        write_memory(path, text, ui_memory_meta(path)["title"], "identify", expected=history.digest(m["text"]))
+        return raw_memory(path)
+    return m
+
+
+def eligible_target(m, other):
+    return (other["path"] != m["path"] and other["text"].strip() and "\ufffd" not in other["text"]
+            and corrections.active(other)
+            and not any(link[1].strip().removesuffix(".md").casefold() == m["stem"].casefold()
+                        for link in corrections.LINKS.finditer(other["body"]))
+            and (m["qualification"]["kind"] != "decision" or other["qualification"]["kind"] == "decision")
+            and not catalog(os.path.dirname(m["path"])).notice(other)[0])
+
+
+def review_note(m, changes, replacement="", target_revision=None):
+    path, original = m["path"], m["text"]
+    if not reviewable(path) or m["qualification"]["state"] == "invalid":
+        raise ValueError(L("Fiche en lecture seule.", "Read-only memory."))
+    state = changes.get("state")
+    source = changes.get("source", "")
+    if state not in qualification.STATES or bool(replacement) != (state == "superseded"):
+        raise ValueError(L("Action invalide.", "Invalid review action."))
+    if len(source) > 300 or redact(source) != source:
+        raise ValueError(L("Référence trop longue ou sensible.", "Source too long or sensitive."))
+    if state == "verified" and not source.strip():
+        raise ValueError(L("Indiquer une source.", "Provide a source."))
+    if not m["qualification"]["memory_id"]:
+        from uuid import uuid4
+        changes["memory_id"] = uuid4().hex
+    if not original.strip() or "\ufffd" in original:
+        raise ValueError(L("Contenu vide ou illisible.", "Empty or unreadable content."))
+    if replacement:
+        target = managed_note(os.path.dirname(path), replacement)
+        if (not eligible_target(m, target) or
+                (target_revision is not None and target_revision != history.digest(target["text"]))):
+            raise ValueError(L("Remplacement indisponible ou modifié.", "Replacement unavailable or changed."))
+        changes.update(replacement=target["stem"], replacement_id=target["qualification"]["memory_id"])
+        if changes["replacement_id"]:
+            changes["replacement_hash"] = history.digest(target["text"])
+    text = qualification.render(original, changes, L=L)
+    if state == "verified" and qualification.inspect(text)["state"] != "verified":
+        raise ValueError(L("Vérifier le contenu et la date limite.", "Check the content and expiry."))
+    if replacement and not changes["replacement_id"]:
+        target = ensure_identity(target)
+        changes.update(replacement_id=target["qualification"]["memory_id"],
+                       replacement_hash=history.digest(target["text"]))
+        text = qualification.render(original, changes, L=L)
+    write_memory(path, text, ui_memory_meta(path)["title"], "review-" + state,
+                 detect_agent(), expected=history.digest(original))
+    refresh()
+
+
+def cmd_review(args):
+    folder = memdir_for(HOME if args.glob else project_root(real(args.cwd or os.getcwd())))
+    m = managed_note(folder, args.name)
+    changes = {k: getattr(args, k) for k in ("kind", "expires", "source") if getattr(args, k) is not None}
+    changes["state"] = args.state or "superseded"
+    review_note(m, changes, args.replace_with or "")
+    print(memory_line(parse_memory(m["path"])))
+    return 0
+
+
+def parse_memory(path):
+    m = raw_memory(path)
+    q = m["qualification"]
+    if (q["memory_id"] or q["state"] == "superseded" or "[[" in m["body"]) and reviewable(path):
+        q["notice"], q["target"] = catalog(os.path.dirname(path)).notice(m)
+    return m
 
 
 REVIEW_LABELS = {
@@ -450,18 +549,23 @@ def review_label(q):
     labels = [L(*REVIEW_LABELS[k]) for k in (q["kind"], q["state"]) if k in REVIEW_LABELS]
     if q["expires"]:
         labels.append(L("échéance ", "expires ") + q["expires"])
+    if q.get("notice"):
+        labels.append(q["notice"])
     return "[" + " · ".join(labels) + "] " if labels else ""
 
 
-def memory_line(m, persistent=False):
+def memory_line(m, persistent=False, limit=180):
     q = m["qualification"]
     # Native agents can load MEMORY.md without running a hook. Keep time-sensitive
     # or checked claims behind a fresh read instead of caching approval forever.
-    if persistent and (q["state"] == "verified" or (q["state"] == "unverified" and q["expires"])):
+    if persistent and q["state"] in ("verified", "unverified") and (
+            q["state"] == "verified" or q["expires"] or "[[" in m["body"]):
         return L("Vérifier l’état avec ", "Check status with ") + "`mem show " + m["stem"] + "`"
     label = review_label(q)
-    if q["state"] in ("retired", "superseded", "disputed", "expired", "changed", "invalid"):
+    if q.get("notice") or q["state"] in ("retired", "superseded", "disputed", "expired", "changed", "invalid"):
         return label + L("Ne pas appliquer. Voir ", "Do not apply. See ") + "`mem show " + m["stem"] + "`"
+    if label and len(label + m["claim"]) > limit:
+        return label + L("Détail requis", "Details required") + " · `mem show " + m["stem"] + "`"
     return label + (m["desc"] or m["title"])
 
 
@@ -471,7 +575,7 @@ def print_memory(path, hide_secrets=False):
     q = m["qualification"]
     label = review_label(q)
     if label:
-        print(label.rstrip() if q["state"] in ("unverified", "verified") else
+        print(label.rstrip() if not q.get("notice") and q["state"] in ("unverified", "verified") else
               label + L("Ne pas appliquer. Archive ci-dessous.", "Do not apply. Archive follows."))
     text = m["text"].rstrip()
     print(redact(text) if hide_secrets else text)
@@ -1547,6 +1651,7 @@ def write_memory(path, text, title, reason, author="", expected=None):
     if os.path.exists(path):
         history.snapshot(HUB, path, ui_memory_meta(path)["title"], "before-" + reason, atomic_write)
     atomic_write(path, text, 0o600)
+    catalog.cache_clear()
     update_memory_index(path, title, memory_line(parse_memory(path), persistent=True), author)
     history.snapshot(HUB, path, title, reason, atomic_write)
 
@@ -1704,17 +1809,20 @@ def cmd_add(args):
     agent = detect_agent()
     today = time.strftime("%Y-%m-%d")
     original = read_text(path) if exists else ""
-    fields = {"name": name, "description": one_line(desc, 300), L("auteur", "author"): agent, "date": today}
+    fields = {"name": name, "description": one_line(desc, sys.maxsize), L("auteur", "author"): agent, "date": today}
     if args.type or not exists:
         fields["type"] = args.type or "project"
     for key in ("kind", "state", "source", "expires"):
         val = getattr(args, key)
         if val is not None:
             fields[key] = val
-    if args.source and redact(args.source) != args.source:
-        raise ValueError(L("La source semble contenir un secret.", "Source appears to contain a secret."))
+    if args.source and (redact(args.source) != args.source or len(args.source) > 300):
+        raise ValueError(L("Référence trop longue ou sensible.", "Source too long or sensitive."))
     if args.state == "verified" and not (args.source or "").strip():
         raise ValueError(L("Indiquer la preuve avec --source.", "Provide evidence using --source."))
+    if (args.kind or args.state) and not qualification.inspect(original)["memory_id"]:
+        from uuid import uuid4
+        fields["memory_id"] = uuid4().hex
     text = qualification.render(original, fields, body, L=L)
     write_memory(path, text, args.title, "update" if exists else "add", agent,
                  expected=history.digest(original) if exists else None)
@@ -1725,13 +1833,22 @@ def cmd_add(args):
 
 
 def checkpoints(p):
+    p.add_argument("--decision-ref", metavar="NAME",
+                   help=L("suivre une décision du projet", "follow a project decision"))
     for field, labels in threads.FIELDS.items():
         p.add_argument("--" + field, help=L(*labels))
     p.add_argument("--status", choices=list(threads.STATUS))
 
 
+def resolve_work(record):
+    if any(u["fields"].get("decision", "").startswith(corrections.PREFIX) for u in record["updates"]):
+        return catalog(memdir_for(record["root"])).resolve_thread(record)
+    return record
+
+
 def work_list(root=None):
-    return sorted(threads.records(HUB, root), key=lambda r: -r["updates"][-1]["ts"])
+    rows = sorted(threads.records(HUB, root), key=lambda r: -r["updates"][-1]["ts"])
+    return [resolve_work(row) for row in rows]
 
 
 def work_summary(data, full=False):
@@ -1743,9 +1860,13 @@ def work_summary(data, full=False):
         out.append(timeline)
     for key in threads.FIELDS:
         entries = rows.get(key, [])
+        if not full and len(entries) > 10:
+            out.append(L("Historique incomplet, consulter --full.", "Partial history, see --full."))
         for entry in entries if full else entries[-10:]:
             src = entry["source"] or entry["agent"]
             value = entry["value"] if full else one_line(entry["value"], 600)
+            if not full and len(entry["value"]) > 600:
+                value = L("Détail requis avant action, consulter --full.", "Details required before action, see --full.")
             out.append("- %s%s%s [%s]" % (L(*threads.FIELDS[key]), COLON, value, src))
     return redact("\n".join(out))
 
@@ -1760,7 +1881,7 @@ def cmd_thread(args):
     prefixes = list(getattr(args, "link", []))
     if getattr(args, "id", None):
         prefixes.append(args.id)
-    if not fields and not prefixes and not args.status:
+    if args.decision_ref is None and not fields and not prefixes and not args.status:
         items = [r for r in work_list(root) if not name or name == r["name"]]
         if name and not items:
             raise ValueError(L("Fil introuvable.", "Thread not found."))
@@ -1783,6 +1904,15 @@ def cmd_thread(args):
             raise ValueError(L("Session introuvable ou ambiguë.", "Missing or ambiguous session."))
         s = matches[0]
         refs.append(dict(s, title=one_line(session_title(s), 120)))
+    if args.decision_ref is not None:
+        if "decision" in fields or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name):
+            raise ValueError(L("Fil ou décision ambiguë.", "Ambiguous thread or decision."))
+        folder = memdir_for(root)
+        m = managed_note(folder, args.decision_ref)
+        if (not corrections.active(m) or m["qualification"]["kind"] != "decision"
+                or catalog(folder).notice(m)[0]):
+            raise ValueError(L("Décision indisponible.", "Decision unavailable."))
+        fields["decision"] = corrections.reference(ensure_identity(m))
     source = refs[-1]["id"] if refs else ""
     if refs and not any(x["name"] == name for x in work_list(root)) and "goal" not in fields:
         _, users, _ = session_events(refs[0], None)
@@ -1792,7 +1922,7 @@ def cmd_thread(args):
             threads.update(HUB, root, name, refs, {"goal": fields.pop("goal")}, None, detect_agent(),
                            refs[0]["id"], atomic_write, L)
     data = threads.update(HUB, root, name, refs, fields, args.status, detect_agent(), source, atomic_write, L)
-    print(work_summary(data))
+    print(work_summary(resolve_work(data)))
     return 0
 
 
@@ -1802,7 +1932,7 @@ def cmd_handoff(args):
             args.text = [sys.stdin.read().strip()] if not any(getattr(args, k) for k in threads.FIELDS) else []
             args.text = [t for t in args.text if t]
         return cmd_thread(args)
-    if args.status or any(getattr(args, key) for key in threads.FIELDS):
+    if args.status or args.decision_ref is not None or any(getattr(args, key) for key in threads.FIELDS):
         raise ValueError(L("Préciser --thread pour une note structurée.", "Use --thread for a structured checkpoint."))
     cwd = real(args.cwd or os.getcwd())
     root = project_root(cwd)
@@ -2141,7 +2271,7 @@ def hook_context(agent, cwd, session_id):
             for path in store["files"][:14]:
                 m = parse_memory(path)
                 q = m["qualification"]
-                if q["state"] not in ("verified", "unverified") or q["kind"] == "hypothesis":
+                if q.get("notice") or q["state"] not in ("verified", "unverified") or q["kind"] == "hypothesis":
                     lines.append("- " + m["stem"] + COLON + review_label(q).strip())
         if glob_ and real(root) != real(HOME):
             names = ", ".join(os.path.basename(f)[:-3] for f in glob_[0]["files"][:14])
@@ -2151,7 +2281,7 @@ def hook_context(agent, cwd, session_id):
             lines.append(L("Mémoires du %s `%s` (%d) :", "Memories of the %s `%s` (%d):") % (role_label(role), p, len(s["files"])))
             for f in s["files"][:14]:
                 m = parse_memory(f)
-                lines.append(("- %s" + COLON + "%s") % (m["stem"], one_line(memory_line(m), 110)))
+                lines.append(("- %s" + COLON + "%s") % (m["stem"], one_line(memory_line(m, limit=110), 110)))
             if len(s["files"]) > 14:
                 lines.append(L("- (%d autres : `mem list --here`)", "- (%d more: `mem list --here`)") % (len(s["files"]) - 14))
         if glob_:
@@ -2240,7 +2370,8 @@ def resume_rule():
         "Ne jamais charger tous les fils ni redemander le contexte.\n"
         "- Une hypothèse reste à vérifier, même répétée. Pour `mem add`, indiquer `--kind hypothesis`, "
         "`--kind observation` ou `--kind decision`. Réserver `--state verified --source \"...\"` "
-        "aux observations et décisions réellement vérifiées, sans secret.",
+        "aux observations et décisions réellement vérifiées, sans secret. Suivre une décision existante avec "
+        "`mem thread <fil> --decision-ref <fiche>`. Signaler les corrections avec `mem review`.",
         "To resume work, reuse the supplied context if relevant and sufficient. Otherwise run "
         "`mem resume --brief` for the latest topic, optionally with keywords, `--id <id>` or "
         "`--thread <name>`. If a constraint is missing or “Details required” appears, check only the "
@@ -2248,7 +2379,8 @@ def resume_rule():
         "thread or ask for the context again.\n"
         "- A repeated hypothesis still needs checking. With `mem add` use `--kind hypothesis`, "
         "`--kind observation` or `--kind decision`. Reserve `--state verified --source \"...\"` "
-        "for observations and decisions actually checked. Never include secrets.")
+        "for observations and decisions actually checked. Never include secrets. Track a decision with "
+        "`mem thread <thread> --decision-ref <note>`. Record corrections with `mem review`.")
 
 
 def block_text():
@@ -3131,6 +3263,7 @@ def mcp_call(name, a, reprise_cwd=None):
     du dossier où il travaille (aucun chemin choisi par l'appelant)."""
     import contextlib
     import io
+    catalog.cache_clear()
     buf = io.StringIO()
     ns = argparse.Namespace
     with contextlib.redirect_stdout(buf):
@@ -3271,8 +3404,8 @@ def ui_index_titles(d):
     return titles
 
 
-def ui_memory_meta(path):
-    m = parse_memory(path)
+def ui_memory_meta(path, memory=None):
+    m = memory or parse_memory(path)
     nice = ui_index_titles(os.path.dirname(path)).get(os.path.basename(path))
     if nice and not nice.lower().endswith(".md"):
         m["title"] = nice
@@ -3314,10 +3447,46 @@ def ui_memory(path):
     allowed = {real(f): f for st in ui_stores() for f in st["files"]}
     if real(path) not in allowed:
         return None
-    meta = ui_memory_meta(path)
-    meta["text"] = read_text(path)
+    path = allowed[real(path)]
+    snapshot = parse_memory(path)
+    meta = ui_memory_meta(path, snapshot)
+    meta["text"] = snapshot["text"]
     meta["versions"] = public_history(path)
+    meta.update(reviewable=False, revision=history.digest(meta["text"]), choices=[])
+    if reviewable(path):
+        folder = os.path.dirname(path)
+        c = catalog(folder)
+        m = c.unique(meta["stem"])
+        if m and c.identifiable(m) and m["qualification"]["state"] != "invalid":
+            meta["reviewable"] = True
+            titles = ui_index_titles(folder)
+            for group in c.names.values():
+                if len(group) == 1 and c.identifiable(group[0]) and eligible_target(m, group[0]):
+                    row = group[0]
+                    title = titles.get(os.path.basename(row["path"])) or row["title"]
+                    meta["choices"].append(dict(name=row["stem"], title=title, revision=history.digest(row["text"])))
     return meta
+
+
+def ui_review(body):
+    fields = {"path", "revision", "state", "source", "kind", "expires", "replacement", "replacement_revision"}
+    if (set(body) != fields or not all(isinstance(v, str) for v in body.values())
+            or bool(body["replacement_revision"]) != bool(body["replacement"])):
+        raise ValueError(L("Révision invalide.", "Invalid review."))
+    with locking.writer(HUB):
+        catalog.cache_clear()
+        path = body["path"]
+        # The client must name an exact, currently indexed project file. No aliases or partial matches.
+        if not any(path in st["files"] and st["kind"] == "projet" for st in all_stores()):
+            raise ValueError(L("Fiche indisponible.", "Memory unavailable."))
+        m = managed_note(os.path.dirname(path), os.path.basename(path)[:-3])
+        if m["path"] != path or history.digest(m["text"]) != body["revision"]:
+            raise ValueError(L("Cette fiche a changé. Actualise-la avant de réessayer.",
+                               "This memory changed. Refresh it before trying again."))
+        changes = {k: body[k] for k in ("state", "source", "kind", "expires")}
+        review_note(m, changes, body["replacement"], body["replacement_revision"])
+        _ui_cache.update(stores=(0, None), titles={})
+    return {"ok": True}
 
 
 def ui_search(q):
@@ -3578,12 +3747,13 @@ def ui_serve(port):
             self.wfile.write(data)
 
         def do_POST(self):
-            if self.path not in ("/api/control/preview", "/api/control/confirm"):
+            if self.path not in ("/api/control/preview", "/api/control/confirm", "/api/review"):
                 return self.send(404, "{}")
             if not controls.valid_request(self.headers, self.server.server_port):
                 return self.send(403, "{}")
             size = self.headers.get("Content-Length", "")
-            if not size.isascii() or not size.isdigit() or len(size) > 4 or not 0 < int(size) <= 2048:
+            limit = 8192 if self.path == "/api/review" else 2048
+            if not size.isascii() or not size.isdigit() or len(size) > 4 or not 0 < int(size) <= limit:
                 return self.send(413, "{}")
             try:
                 self.connection.settimeout(5)
@@ -3594,8 +3764,11 @@ def ui_serve(port):
                 return self.send(400, "{}")
             try:
                 with lock:
-                    fn = actions.preview if self.path.endswith("/preview") else actions.confirm
-                    result = fn(body)
+                    if self.path == "/api/review":
+                        result = ui_review(body)
+                    else:
+                        fn = actions.preview if self.path.endswith("/preview") else actions.confirm
+                        result = fn(body)
                 return self.send(200, json.dumps(result, ensure_ascii=False))
             except ValueError as exc:
                 return self.send(409, json.dumps({"error": str(exc)}))
@@ -3634,6 +3807,7 @@ def ui_serve(port):
                         return self.send(503, "{}")
                     return self.send(200, json.dumps({"items": items}))
                 with lock:
+                    catalog.cache_clear()
                     if u.path == "/api/monitor":
                         data = hub.read(brief=q.get("brief") == "1")
                     elif u.path == "/api/overview":
@@ -3811,6 +3985,7 @@ Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien r
 
   mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
   mem sync <dossier>      partage facultatif par dossier, voir mem sync --help\n  mem audit               signaler les mémoires à vérifier
+  mem review <nom>        vérifier, contester, retirer ou remplacer une fiche
   mem history <nom>       versions, --diff ID compare
   mem restore <nom> ID    aperçu de la restauration, --yes pour appliquer
   mem thread [nom]        relier les sessions (--link ID) et noter les décisions (--decision)\n  mem resume [--brief]    reprendre un seul fil, --brief pour un relais court
@@ -3830,6 +4005,7 @@ Antigravity, Gemini CLI, Grok...), so work moves from one agent to another witho
 
   mem                     context of the current folder (memories + latest work by any agent)
   mem sync <folder>       optional folder sync, see mem sync --help\n  mem audit               list memory review suggestions
+  mem review <name>       verify, dispute, retire or replace a note
   mem history <name>      versions, --diff ID to compare
   mem restore <name> ID   preview a restore, --yes to apply
   mem thread [name]       link sessions (--link ID) and record decisions (--decision)\n  mem resume [--brief]    pick up one session, --brief for a short handover
@@ -3846,7 +4022,7 @@ Memories stay where each agent writes them; the hub (~/.agents/memory) only link
 Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --lang`."""
 
 
-COMMANDS = ("sync", "audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
+COMMANDS = ("review", "sync", "audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
             "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "monitor", "help")
 
 
@@ -3910,6 +4086,16 @@ def main(argv):
     p.add_argument("--global", dest="glob", action="store_true", help=L("valable pour tous les projets", "valid for every project"))
     p.add_argument("--update", action="store_true", help=L("remplacer une mémoire existante", "replace an existing memory"))
     p.add_argument("--force", action="store_true")
+
+    p = common(sub.add_parser("review", help=L("réviser une mémoire", "review a memory")))
+    p.add_argument("name", help=L("nom exact dans ce projet", "exact name in this project"))
+    p.add_argument("--global", dest="glob", action="store_true")
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--state", choices=["verified", "disputed", "retired", "unverified"])
+    action.add_argument("--replace-with", metavar="NAME", help=L("fiche active du même dossier", "active note in the same folder"))
+    p.add_argument("--kind", choices=qualification.KINDS)
+    p.add_argument("--source", help=L("preuve ou motif, sans secret", "evidence or reason, no secrets"))
+    p.add_argument("--expires", metavar="YYYY-MM-DD", help=L("vide pour effacer", "empty to clear"))
 
     p = common(sub.add_parser("handoff", help=L("note de relais avant de quitter (sans texte : les lire)", "handoff note before leaving (without text: read them)")))
     p.add_argument("text", nargs="*")
@@ -4002,14 +4188,14 @@ def main(argv):
 
     args = ap.parse_args(argv)
     fn = {
-        "sync": cmd_sync, "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
+        "review": cmd_review, "sync": cmd_sync, "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
         "thread": cmd_thread, "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
         "add": cmd_add, "handoff": cmd_handoff, "sessions": cmd_sessions, "list": cmd_list,
         "path": cmd_path, "index": cmd_index, "install": cmd_install, "uninstall": cmd_uninstall, "doctor": cmd_doctor,
         "hook": cmd_hook, "mcp": cmd_mcp, "ui": cmd_ui,
     }[args.cmd]
     try:
-        writing = (args.cmd in ("add", "thread", "handoff") or getattr(args, "snapshot", False)
+        writing = (args.cmd in ("add", "thread", "handoff", "review") or getattr(args, "snapshot", False)
                    or (args.cmd == "sync" and args.apply) or (args.cmd == "restore" and args.yes))
         if writing:
             with locking.writer(HUB):

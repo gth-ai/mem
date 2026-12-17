@@ -179,6 +179,21 @@ def main():
                   detail["qualification"]["source"] == "Trial 03" and
                   detail["qualification"] == hypothesis["qualification"] == node["qualification"])
 
+            # Exercise the same local write boundary as the hub. Neither a stale
+            # confirmation nor a cross-origin request can replace current content.
+            from urllib.error import HTTPError
+            base = "http://127.0.0.1:" + PORT
+            def review(data, origin=base):
+                request = urllib.request.Request(base + "/api/review", json.dumps(data).encode(),
+                                                 {"Origin": origin, "Content-Type": "application/json",
+                                                  "X-Mem-Control": "1"})
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as res:
+                        return res.status if json.load(res).get("ok") else 0
+                except HTTPError as exc:
+                    exc.close()
+                    return exc.code
+
             monitor = api("monitor")
             check("reading live view keeps monitoring opt-in", monitor["enabled"] is False
                   and monitor["groups"] == [] and monitor["history"] == [])
@@ -193,6 +208,23 @@ def main():
             versions = api("memory", path=path)["versions"]
             diff = api("diff", path=path, left=versions[-1]["id"])["diff"]
             check("hub shows revision diff", "-v1" in diff and "+v2" in diff)
+            request = dict(path=detail["path"], revision=detail["revision"], source="Check 12",
+                           kind="observation", state="verified", expires="", replacement="", replacement_revision="")
+            check("hub restricts review writes to exact local requests",
+                  detail["reviewable"] and review(request, "https://example.org") == 403
+                  and review(dict(request, path=MEM)) == 409 and review(dict(request, source="")) == 409
+                  and review(dict(request, kind="hypothesis")) == 409 and review(dict(request, extra="X")) == 409)
+            check("confirming a reviewed revision succeeds only once", review(request) == 200 and review(request) == 409)
+            current = api("memory", path=detail["path"])
+            check("review updates the source and history", current["qualification"]["state"] == "verified"
+                  and current["qualification"]["source"] == "Check 12"
+                  and current["revision"] != detail["revision"] and len(current["versions"]) > len(detail["versions"]))
+            choice = current["choices"][0]
+            replace = dict(request, revision=current["revision"], state="superseded", replacement=choice["name"],
+                           replacement_revision=choice["revision"])
+            check("replacement requires an unchanged destination",
+                  review(dict(replace, replacement_revision="0"*64)) == 409 and review(replace) == 200
+                  and api("memory", path=detail["path"])["qualification"]["target"].endswith(choice["name"]+".md"))
         r = mem("ui", "--stop")
         down = False
         for _ in range(20):

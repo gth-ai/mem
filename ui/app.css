@@ -96,6 +96,28 @@ main { height: calc(100vh - var(--head)); }
 .qualification-details dl > div { display: flex; flex-wrap: wrap; gap: 0 6px; margin-top: 4px; }
 .qualification-details dt { color: var(--muted); }
 .qualification-details dd { margin: 0; }
+.qualification-notice { display: block; font-size: 13px; color: var(--warn); overflow-wrap: anywhere; }
+.review-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; font-size: 13px; }
+.review-button { border-color: transparent; color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.review-actions a { text-underline-offset: 3px; }
+.review-dialog { max-height: 92vh; max-height: 92dvh; overflow: auto; overflow-wrap: anywhere; }
+.review-fields { border: 0; padding: 0; margin: 10px 0 0; min-width: 0; }
+.review-fields label:not([hidden]) { display: block; font-size: 13px; font-weight: 600; margin-top: 10px; }
+.review-fields select, .review-fields input { background: var(--bg); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 7px; display: block; width: 100%; min-width: 0; min-height: 36px; margin: 3px 0; font: 14px var(--sans); padding: 6px 8px; }
+.review-dialog [hidden] { display: none; }
+.review-preview dl { background: var(--sunken); padding: 10px 12px; border-radius: 8px; }
+.review-preview dl > div { display: flex; gap: 4px 12px; flex-wrap: wrap; justify-content: space-between; }
+.review-preview dl > div + div { margin-top: 6px; }
+.review-preview dt { color: var(--muted); }
+.review-preview dd { margin: 0; font-weight: 600; }
+.review-dialog .ctl-footer button { height: auto; }
+@media (max-width: 520px) {
+  .review-dialog.ctl-dialog { padding: 16px; }
+  .review-fields select, .review-fields input { font-size: 16px; }
+  .review-dialog .ctl-footer button, .review-button { min-height: 40px; }
+}
+@media (prefers-color-scheme: dark) { .review-fields input { color-scheme: dark; } }
 .reader { padding: 30px clamp(20px, 4vw, 56px) 80px; }
 .reader .inner { max-width: 74ch; }
 .reader h1 { margin: 0 0 8px; font-size: 26px; line-height: 1.2; letter-spacing: -0.015em; overflow-wrap: anywhere; }
