@@ -1,6 +1,5 @@
 """Conservative, explainable review signals. No edits, guessing or automatic cleanup."""
 from collections import defaultdict
-import datetime
 import os
 import re
 import time
@@ -30,7 +29,6 @@ def audit(stores, parse, days=180, scope=None):
     for st in stores:
         for path in st["files"]:
             names[normalize(os.path.basename(path)[:-3])].add(st["dir"])
-    today = datetime.date.today()
     for st in stores:
         if scope is not None and st["dir"] not in scope:
             continue
@@ -42,9 +40,14 @@ def audit(stores, parse, days=180, scope=None):
                 age = int((time.time() - os.path.getmtime(path)) // 86400)
             except OSError:
                 continue
-            expiry = re.search(r"(?m)^\s*expires:\s*(\d{4}-\d{2}-\d{2})\b", m["text"][:1500])
-            if (expiry and expiry[1] <= today.isoformat()) or age >= days:
-                rows.append(dict(kind="stale", path=path, detail=expiry[1] if expiry and expiry[1] <= today.isoformat() else str(age) + " d"))
+            review = m.get("qualification", {})
+            state = review.get("state")
+            if state in ("changed", "expired", "disputed", "invalid"):
+                rows.append(dict(kind="qualification", path=path, detail=state))
+            if age >= days and state not in ("retired", "superseded", "expired"):
+                rows.append(dict(kind="stale", path=path, detail=str(age) + " d"))
+            if state in ("retired", "superseded"):
+                continue
             for link in sorted(set(re.findall(r"\[\[([^\]|#\n]{1,120})(?:[|#][^\]\n]*)?\]\]", body))):
                 targets = names.get(normalize(link.strip()).removesuffix(".md"), set())
                 if st["dir"] not in targets and len(targets) != 1:

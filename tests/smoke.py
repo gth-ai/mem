@@ -148,6 +148,10 @@ def main():
                 r = run(argv, shell=sh is None)
                 check("block command runs (%s)" % label, "deploy-pipeline" in r.stdout, (cmd, r.stdout[:300], r.stderr[:600]))
 
+        r = mem("add", "Limit", "--desc", "Unconfirmed delay", "--kind", "hypothesis",
+                "--source", "Trial 03", cwd=acme)
+        check("save a hypothesis with its source", r.returncode == 0, r.stderr)
+
         # The page.
         r = mem("ui", "--no-open")
         body, ok = "", False
@@ -165,6 +169,15 @@ def main():
                 url = "http://127.0.0.1:%s/api/%s?%s" % (PORT, endpoint, urlencode(params))
                 with urllib.request.urlopen(url, timeout=5) as res:
                     return json.load(res)
+
+            matches = api("search", q="Unconfirmed")["results"]
+            hypothesis = next(row for row in matches if row.get("stem") == "limit")
+            detail = api("memory", path=hypothesis["path"])
+            node = next(n for n in api("network")["memories"]["nodes"] if n["id"] == hypothesis["path"])
+            check("hub shares the same review across search, reader and network",
+                  detail["qualification"]["kind"] == "hypothesis" and
+                  detail["qualification"]["source"] == "Trial 03" and
+                  detail["qualification"] == hypothesis["qualification"] == node["qualification"])
 
             monitor = api("monitor")
             check("reading live view keeps monitoring opt-in", monitor["enabled"] is False

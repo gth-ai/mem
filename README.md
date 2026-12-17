@@ -37,13 +37,11 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
-## New in v2.1.0
+## New in v2.2.0
 
-Which session is using the most memory? On macOS and Linux, turn on [Live](#live-sessions) in `mem ui` to see CPU and memory use by session, inspect shared services and review the last 24 hours. Open a linked conversation or thread to see what the agent was working on.
+Keep a hypothesis visible when another agent picks up your work. For example, use `mem add "Queue delay" --desc "Retries may explain the delay" --kind hypothesis --source "Trace 42"`. A check applies to a specific revision. Edits, expiry and disputes show up in the hub and in agent context.
 
-On macOS, you can also inspect OrbStack containers and stop or restart eligible sessions after confirmation. Restarting opens the saved conversation in Terminal. It does not rerun interrupted commands.
-
-**[v2.1.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
+**[v2.2.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
 
 ## Follow a task across agents
 

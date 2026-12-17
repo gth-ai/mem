@@ -187,9 +187,54 @@ function renderStores() {
   }
 }
 
+// The server resolves expiry and changes. Never infer verification from a source or a date.
+const memoryKinds = {
+  observation: t("Observation", "Observation"),
+  hypothesis: t("Hypothèse", "Hypothesis"),
+  decision: t("Décision", "Decision")
+};
+const reviewStates = {
+  unverified: t("Non vérifiée", "Unverified"), verified: t("Vérifiée", "Verified"),
+  disputed: t("Contestée", "Disputed"), retired: t("Retirée", "Retired"),
+  superseded: t("Remplacée", "Superseded"), expired: t("Expirée", "Expired"),
+  changed: t("À revérifier", "Check again"), invalid: t("Qualification invalide", "Invalid metadata")
+};
+
+function qualificationLabel(q) {
+  if (!q || ((!q.state || q.state === "unverified") && !q.kind && !q.source && !q.expires && !q.verified_on && !q.replacement)) return "";
+  const kind = Object.hasOwn(memoryKinds, q.kind) ? memoryKinds[q.kind] : "";
+  const status = q.state || "unverified";
+  return [kind, Object.hasOwn(reviewStates, status) ? reviewStates[status] : reviewStates.invalid].filter(Boolean).join(" · ");
+}
+
+function qualificationBadge(q) {
+  const text = qualificationLabel(q);
+  if (!text) return null;
+  const tone = q.state === "verified" ? "ok" : q.state === "unverified" && q.kind !== "hypothesis" ? "" : "warn";
+  return h("span", {class:"qualification " + tone, text});
+}
+
+function qualificationDetails(q) {
+  const badge = qualificationBadge(q);
+  if (!badge) return null;
+  const field = (label, value) => value ? h("div", {}, h("dt", {text:label}), h("dd", {text:value})) : null;
+  const notes = {
+    changed: t("Le contenu a changé depuis sa vérification. Vérifie la source avant de réutiliser cette information.",
+               "The content has changed since it was checked. Check the source before relying on it."),
+    invalid: t("Contrôle les métadonnées du fichier Markdown avant de réutiliser cette information.",
+               "Review the Markdown metadata before relying on this information.")
+  };
+  return h("div", {class:"qualification-details"}, badge,
+    Object.hasOwn(notes, q.state) && h("p", {text:notes[q.state]}),
+    h("dl", {}, field(t("Source", "Source"), q.source),
+      field(q.state === "verified" ? t("Vérifiée le", "Verified on") : t("Vérification passée", "Previous check"), q.verified_on),
+      field(t("Échéance", "Expires"), q.expires), field(t("Remplacée par", "Replaced by"), q.replacement)));
+}
+
 function memoryItem(m, withStore) {
   return h("button", { class: "item", type: "button", "aria-current": String(state.mem === m.path), onclick: () => openMemory(m.path) },
     h("span", { class: "t", text: m.title }),
+    qualificationBadge(m.qualification),
     m.desc && m.desc !== m.title ? h("span", { class: "d", text: m.desc }) : null,
     (m.excerpt || []).map(x => h("span", { class: "x", text: x })),
     h("span", { class: "meta" },
@@ -267,6 +312,7 @@ async function openMemory(path) {
     const inner = h("div", { class: "inner" },
       h("button", { class: "ghost back", type: "button", onclick: closeReader }, t("Retour à la liste", "Back to the list")),
       h("h1", { text: m.title }),
+      qualificationDetails(m.qualification),
       m.desc && m.desc !== m.title ? h("p", { class: "desc", text: m.desc }) : null,
       h("div", { class: "meta" },
         store ? h("span", { class: "chip", text: store.label }) : null,
@@ -660,10 +706,12 @@ function renderMemoryNetwork() {
   const nodes = [], links = [];
   for (const n of mems) {
     const k = deg(n.id);
+    const status = qualificationLabel(n.qualification);
+    const heading = n.title + " (" + storeName(n.store) + ")" + (status ? " · " + status : "");
     nodes.push({ id: n.id, cls: "mem", r: 4 + Math.min(6, k * 0.8), label: cut(n.title, 30), show: !all || k >= 4, store: n.store,
-      onClick: () => openMemory(n.id), aria: n.title + t(", dossier ", ", folder ") + storeName(n.store) + " : " + plural(k, t("renvoi", "link"), t("renvois", "links")) + t(". Ouvrir.", ". Open."),
-      tip: () => ({ head: n.title + " (" + storeName(n.store) + ")",
-        rows: (near.get(n.id) || []).slice(0, 6).map(id => ({ key: "kmem", label: cut(byId.get(id).title, 38), value: "" }))
+      onClick: () => openMemory(n.id), aria: heading + ", " + plural(k, t("renvoi", "link"), t("renvois", "links")) + t(". Ouvrir.", ". Open."),
+      tip: () => ({ head: heading,
+        rows: (near.get(n.id) || []).slice(0, 6).map(id => ({ key: "kmem", label: cut(byId.get(id).title, 38), value: qualificationLabel(byId.get(id).qualification) }))
           .concat(k > 6 ? [{ label: t("et ", "and ") + (k - 6) + t(" autres", " more"), value: "" }] : []),
         total: { label: k ? t("Reliée à", "Linked to") : t("Aucun renvoi", "No link"), value: k ? plural(k, t("mémoire", "memory"), t("mémoires", "memories")) : "" } }) });
   }
@@ -679,8 +727,8 @@ function renderMemoryNetwork() {
     emptyText: t("Aucune mémoire dans ce dossier.", "No memory in this folder."),
     legend: [{ cls: "kmem round", label: t("Mémoire (plus grosse si plus reliée)", "Memory (bigger when more linked)") }, { cls: "kline", label: t("Renvoi entre deux mémoires", "Link between two memories") }],
     nodes: nodes, links: links,
-    table: () => HubCharts.dataTable([t("Mémoire", "Memory"), t("Renvois", "Links")], mems.slice().sort((a, b) => deg(b.id) - deg(a.id) || a.title.localeCompare(b.title, "fr"))
-      .map(n => [n.title + " (" + storeName(n.store) + ")", deg(n.id)]))
+    table: () => HubCharts.dataTable([t("Mémoire", "Memory"), t("Qualification", "Review status"), t("Renvois", "Links")], mems.slice().sort((a, b) => deg(b.id) - deg(a.id) || a.title.localeCompare(b.title, "fr"))
+      .map(n => [n.title + " (" + storeName(n.store) + ")", qualificationLabel(n.qualification), deg(n.id)]))
   });
 
   const box = $("#net-broken");
@@ -781,8 +829,9 @@ async function loadWork() {
 
 async function loadAudit() {
   const box = $("#audit");
-  const names = {conflict:t("Contradictions possibles","Possible contradictions"),duplicate:t("Doublons","Duplicates"),
-    similar:t("Contenu similaire","Similar content"), stale:t("À revalider","Review dates"),
+  const names = {qualification:t("Informations à vérifier","Information to check"),
+    conflict:t("Contradictions possibles","Possible contradictions"),duplicate:t("Doublons","Duplicates"),
+    similar:t("Contenu similaire","Similar content"), stale:t("Échéance ou ancienneté","Expiry or age"),
     broken:t("Renvois sans cible","Broken links"), ambiguous:t("Renvois ambigus","Ambiguous links")};
   try {
     const {items} = await api("/api/audit");
@@ -797,7 +846,7 @@ async function loadAudit() {
         group.map(item=>h("div",{class:"finding"},link(item.path),item.other?link(item.other):null,
           HubLinks.badge("store", folders.get(item.path)),
           item.other && folders.get(item.other) !== folders.get(item.path) && HubLinks.badge("store", folders.get(item.other)),
-          h("span",{text:item.detail||""})))));
+          kind === "qualification" ? qualificationBadge({state:item.detail}) : h("span",{text:item.detail||""})))));
     }
     if (!items.length) box.append(h("div",{class:"card empty",text:t("Aucun signalement.","Nothing to review.")}));
   } catch(e) {box.textContent = e.message;}
@@ -993,6 +1042,7 @@ async function refreshAll(announce) {
     const v = currentView();
     if (v === "memoires" && state.query && !viewArgs().has("store")) onSearch();
     if (v !== "direct") showView();
+    if (announce && v === "memoires" && state.mem) await openMemory(state.mem);
     if (v !== "agents") api("/api/agents").then(d => setHealth(d.healthy)).catch(() => {});
     if (announce) toast(t("Hub relu", "Hub reloaded"));
   } catch (e) {

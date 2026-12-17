@@ -37,13 +37,11 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.1.0
+## Nouveautés de la v2.2.0
 
-Quelle session utilise le plus de mémoire ? Sur macOS et Linux, active le [suivi en direct](#sessions-en-direct) dans `mem ui` pour voir la consommation de mémoire et de processeur par session, examiner les services partagés et consulter les dernières 24 heures. Ouvre la conversation ou le fil associé pour retrouver le travail de l’agent.
+Une hypothèse reste visible quand un autre agent reprend ton travail. Exemple avec `mem add "Latence" --desc "Les relances pourraient expliquer le délai" --kind hypothesis --source "Trace 42"`. La vérification porte sur une version précise. Les modifications, les échéances et les contestations apparaissent dans le hub et dans le contexte des agents.
 
-Sur macOS, tu peux aussi examiner les conteneurs OrbStack et, après confirmation, arrêter ou relancer les sessions compatibles. La relance ouvre la conversation enregistrée dans Terminal. Les commandes interrompues ne sont pas réexécutées.
-
-**[Guide v2.1.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
+**[Guide v2.2.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 

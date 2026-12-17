@@ -21,10 +21,10 @@ import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from memlib import threads, retrieval, history, quality, exchange, locking
+from memlib import threads, retrieval, history, quality, exchange, locking, qualification
 from functools import lru_cache
 
-RELEASE = "2.1.0"
+RELEASE = "2.2.0"
 VERSION = "4"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
@@ -416,22 +416,8 @@ def detect_agent():
 
 def parse_memory(path):
     text = read_text(path)
-    meta = {}
-    body = text
-    if text.startswith("---"):
-        end = text.find("\n---", 3)
-        if end != -1:
-            for line in text[3:end].splitlines():
-                m = re.match(r"^\s*(name|title|description|type)\s*:\s*(.*)$", line)
-                if m and m.group(1) not in meta:
-                    val = m.group(2).strip()
-                    if len(val) > 1 and val[0] == val[-1] == '"':
-                        try:
-                            val = json.loads(val)
-                        except Exception:
-                            val = val[1:-1]
-                    meta[m.group(1)] = val.strip("'")
-            body = text[end + 4:].lstrip("\n")
+    meta, body = qualification.split(text)
+    review = qualification.inspect(text, parsed=(meta, body))
     stem = os.path.basename(path)[:-3] if path.endswith(".md") else os.path.basename(path)
     title = meta.get("title") or meta.get("name")
     if not title:
@@ -446,8 +432,49 @@ def parse_memory(path):
                 break
     return {
         "path": path, "stem": stem, "title": title, "desc": one_line(desc or "", 180),
-        "type": meta.get("type", ""), "text": text, "body": body,
+        "type": meta.get("type", ""), "text": text, "body": body, "qualification": review,
     }
+
+
+REVIEW_LABELS = {
+    "decision": ("décision", "decision"), "observation": ("observation", "observation"),
+    "hypothesis": ("hypothèse", "hypothesis"), "verified": ("vérifiée", "verified"),
+    "disputed": ("contestée", "disputed"), "retired": ("retirée", "retired"),
+    "superseded": ("remplacée", "superseded"), "expired": ("expirée", "expired"),
+    "changed": ("modifiée, à revérifier", "changed, recheck"),
+    "invalid": ("qualification invalide", "invalid review"),
+}
+
+
+def review_label(q):
+    labels = [L(*REVIEW_LABELS[k]) for k in (q["kind"], q["state"]) if k in REVIEW_LABELS]
+    if q["expires"]:
+        labels.append(L("échéance ", "expires ") + q["expires"])
+    return "[" + " · ".join(labels) + "] " if labels else ""
+
+
+def memory_line(m, persistent=False):
+    q = m["qualification"]
+    # Native agents can load MEMORY.md without running a hook. Keep time-sensitive
+    # or checked claims behind a fresh read instead of caching approval forever.
+    if persistent and (q["state"] == "verified" or (q["state"] == "unverified" and q["expires"])):
+        return L("Vérifier l’état avec ", "Check status with ") + "`mem show " + m["stem"] + "`"
+    label = review_label(q)
+    if q["state"] in ("retired", "superseded", "disputed", "expired", "changed", "invalid"):
+        return label + L("Ne pas appliquer. Voir ", "Do not apply. See ") + "`mem show " + m["stem"] + "`"
+    return label + (m["desc"] or m["title"])
+
+
+def print_memory(path, hide_secrets=False):
+    m = parse_memory(path)
+    print("# %s\n" % path)
+    q = m["qualification"]
+    label = review_label(q)
+    if label:
+        print(label.rstrip() if q["state"] in ("unverified", "verified") else
+              label + L("Ne pas appliquer. Archive ci-dessous.", "Do not apply. Archive follows."))
+    text = m["text"].rstrip()
+    print(redact(text) if hide_secrets else text)
 
 
 def unslug(name):
@@ -664,7 +691,7 @@ def build_index(stores, write=True):
         for f in s["files"]:
             m = parse_memory(f)
             total += 1
-            lines.append(("- [%s](%s)" + COLON + "%s") % (m["stem"], f, m["desc"] or m["title"]))
+            lines.append(("- [%s](%s)" + COLON + "%s") % (m["stem"], f, memory_line(m)))
         lines.append("")
     lines.insert(5, L("%d mémoires, %d dossiers.", "%d memories, %d folders.") % (total, len(ordered)))
     text = "\n".join(lines).rstrip() + "\n"
@@ -1343,7 +1370,7 @@ def cmd_context(args):
         out.append(head)
         for f in s["files"]:
             m = parse_memory(f)
-            out.append(("- %s" + COLON + "%s") % (m["stem"], m["desc"] or m["title"]))
+            out.append(("- %s" + COLON + "%s") % (m["stem"], memory_line(m)))
         out.append("")
     sessions = collect_sessions(scope_roots(cwd), days=30, limit=5)
     notes = read_handoffs(root, sessions[0]["id"] if sessions else "", len(sessions) < 2)
@@ -1380,7 +1407,7 @@ def cmd_list(args):
         if args.verbose or args.here:
             for f in s["files"]:
                 m = parse_memory(f)
-                print(("    %s" + COLON + "%s") % (m["stem"], m["desc"]))
+                print(("    %s" + COLON + "%s") % (m["stem"], memory_line(m)))
     return 0
 
 
@@ -1416,8 +1443,7 @@ def cmd_show(args):
         for f in hits[:20]:
             print("  mem show %s" % f)
         return 1
-    print("# %s\n" % hits[0])
-    print(read_text(hits[0]).rstrip())
+    print_memory(hits[0])
     return 0
 
 
@@ -1482,7 +1508,7 @@ def cmd_search(args):
         return 1
     print(L("%d résultat(s) pour « %s »\n", '%d result(s) for "%s"\n') % (len(results) + len(conversations), text))
     for score, label, m, lines in results[:args.n]:
-        print(redact(("[%s] %s" + COLON + "%s") % (label, m["stem"], m["desc"])))
+        print(redact(("[%s] %s" + COLON + "%s") % (label, m["stem"], memory_line(m))))
         print("    %s" % m["path"])
         for line in lines:
             print("    > %s" % line)
@@ -1511,7 +1537,7 @@ def write_memory(path, text, title, reason, author="", expected=None):
     if os.path.exists(path):
         history.snapshot(HUB, path, ui_memory_meta(path)["title"], "before-" + reason, atomic_write)
     atomic_write(path, text, 0o600)
-    update_memory_index(path, title, parse_memory(path)["desc"], author)
+    update_memory_index(path, title, memory_line(parse_memory(path), persistent=True), author)
     history.snapshot(HUB, path, title, reason, atomic_write)
 
 
@@ -1667,9 +1693,21 @@ def cmd_add(args):
         return 1
     agent = detect_agent()
     today = time.strftime("%Y-%m-%d")
-    text = (("---\nname: %s\ndescription: %s\nmetadata:\n  type: %s\n  " + L("auteur", "author") + ": %s\n  date: %s\n---\n\n%s\n")
-            % (name, json.dumps(one_line(desc, 300), ensure_ascii=False), args.type, agent, today, body))
-    write_memory(path, text, args.title, "update" if exists else "add", agent)
+    original = read_text(path) if exists else ""
+    fields = {"name": name, "description": one_line(desc, 300), L("auteur", "author"): agent, "date": today}
+    if args.type or not exists:
+        fields["type"] = args.type or "project"
+    for key in ("kind", "state", "source", "expires"):
+        val = getattr(args, key)
+        if val is not None:
+            fields[key] = val
+    if args.source and redact(args.source) != args.source:
+        raise ValueError(L("La source semble contenir un secret.", "Source appears to contain a secret."))
+    if args.state == "verified" and not (args.source or "").strip():
+        raise ValueError(L("Indiquer la preuve avec --source.", "Provide evidence using --source."))
+    text = qualification.render(original, fields, body, L=L)
+    write_memory(path, text, args.title, "update" if exists else "add", agent,
+                 expected=history.digest(original) if exists else None)
     refresh()
     print(("%s" + COLON + "%s") % (L("Mémoire mise à jour", "Memory updated") if exists else L("Mémoire enregistrée", "Memory saved"), path))
     print(L("Portée : %s. Visible de tous les agents (index : %s).", "Scope: %s. Visible to every agent (index: %s).") % (L("globale", "global") if real(root) == real(HOME) else root, INDEX_FILE))
@@ -1819,14 +1857,13 @@ def print_digest(sess, full=False, brief=False):
         for ts, t in users[-n_users:]:
             print("- %s" % redact(one_line(t, 1200 if full else 420)))
     if assistants and not full:
-        last = assistants[-1][1]
-        limit = 6000 if full else (700 if brief else 2200)
+        last = redact(assistants[-1][1])
+        limit = 700 if brief else 2200
         if len(last) > limit:
-            last = last[-limit:]
-            cut = last.find("\n")
-            if not 0 <= cut < 300:
-                cut = last.find(" ")
-            last = "[…] " + last[cut + 1:].lstrip()
+            warning = L("[Extrait incomplet, vérifier les réserves avec --full]",
+                        "[Incomplete excerpt, check caveats with --full]")
+            keep = (limit - len(warning) - 2) // 2
+            last = last[:keep] + "\n" + warning + "\n" + last[-keep:]
         print(L("\nDernière réponse de l'agent :\n", "\nLatest answer from the agent:\n"))
         print("\n".join("> " + l for l in redact(last).splitlines()))
     print("")
@@ -2048,7 +2085,13 @@ def hook_context(agent, cwd, session_id):
     proj = [(role, p, s) for role, p, s in chain if role in ("projet", "dossier courant", "parent")]
     glob_ = [s for role, _, s in chain if role == "global"]
     if agent == "claude":
-        # Claude charge déjà nativement le MEMORY.md de son projet : inutile de le répéter.
+        # Claude reads its index directly. Surface any caveats that may postdate that file.
+        for _, _, store in proj[:2]:
+            for path in store["files"][:14]:
+                m = parse_memory(path)
+                q = m["qualification"]
+                if q["state"] not in ("verified", "unverified") or q["kind"] == "hypothesis":
+                    lines.append("- " + m["stem"] + COLON + review_label(q).strip())
         if glob_ and real(root) != real(HOME):
             names = ", ".join(os.path.basename(f)[:-3] for f in glob_[0]["files"][:14])
             lines.append(L("Mémoires globales (`mem show <nom>`) : %s.", "Global memories (`mem show <name>`): %s.") % names)
@@ -2057,7 +2100,7 @@ def hook_context(agent, cwd, session_id):
             lines.append(L("Mémoires du %s `%s` (%d) :", "Memories of the %s `%s` (%d):") % (role_label(role), p, len(s["files"])))
             for f in s["files"][:14]:
                 m = parse_memory(f)
-                lines.append(("- %s" + COLON + "%s") % (m["stem"], one_line(m["desc"], 110)))
+                lines.append(("- %s" + COLON + "%s") % (m["stem"], one_line(memory_line(m), 110)))
             if len(s["files"]) > 14:
                 lines.append(L("- (%d autres : `mem list --here`)", "- (%d more: `mem list --here`)") % (len(s["files"]) - 14))
         if glob_:
@@ -3038,8 +3081,7 @@ def mcp_call(name, a, reprise_cwd=None):
                 for f in hits[:20]:
                     print("  %s" % f)
             else:
-                print("# %s\n" % hits[0])
-                print(redact(read_text(hits[0]).rstrip()))
+                print_memory(hits[0], hide_secrets=True)
         elif name == "memoire_reprise" and reprise_cwd:
             cmd_resume(ns(cwd=reprise_cwd, all=False, days=None, agent=None, thread=a.get("thread"), full=bool(a.get("detail")),
                           id=re.sub(r"[^A-Za-z0-9-]", "", str(a.get("id") or ""))[:40] or None,
@@ -3172,7 +3214,7 @@ def ui_memory_meta(path):
     m["title"] = m["title"].replace("`", "")
     return {"path": path, "stem": m["stem"], "title": no_dash(m["title"]), "desc": no_dash(m["desc"]),
             "type": m["type"], "author": au.group(1) if au else "", "date": dt.group(1) if dt else "",
-            "mtime": mtime, "size": size}
+            "mtime": mtime, "size": size, "qualification": m["qualification"]}
 
 
 def ui_overview():
@@ -3369,7 +3411,7 @@ def ui_network(days):
             m = ui_memory_meta(f)
             key = norm(m["stem"])
             nodes.append({"id": f, "stem": m["stem"], "title": m["title"], "desc": one_line(m.get("desc") or "", 160),
-                          "type": m.get("type") or "", "store": st["label"]})
+                          "type": m.get("type") or "", "store": st["label"], "qualification": m["qualification"]})
             by_stem.setdefault(key, []).append(f)
             in_store[(st["label"], key)] = f
     links, seen, unresolved = [], set(), []
@@ -3775,7 +3817,12 @@ def main(argv):
     p.add_argument("title")
     p.add_argument("--desc", help=L("résumé en une ligne (obligatoire)", "one-line summary (required)"))
     p.add_argument("--body", help=L("détail (sinon lu sur l'entrée standard)", "details (otherwise read from standard input)"))
-    p.add_argument("--type", default="project", choices=["project", "feedback", "user", "reference"])
+    p.add_argument("--type", choices=["project", "feedback", "user", "reference"])
+    p.add_argument("--kind", choices=qualification.KINDS, help=L("nature de la fiche", "kind of claim"))
+    p.add_argument("--state", choices=["unverified", "verified", "disputed", "retired"],
+                   help=L("état de vérification", "review state"))
+    p.add_argument("--source", help=L("preuve ou référence sans secret", "evidence or reference, no secrets"))
+    p.add_argument("--expires", metavar="YYYY-MM-DD", help=L("date limite exclue", "first day past validity"))
     p.add_argument("--name", help=L("nom de fichier (sans .md)", "file name (without .md)"))
     p.add_argument("--global", dest="glob", action="store_true", help=L("valable pour tous les projets", "valid for every project"))
     p.add_argument("--update", action="store_true", help=L("remplacer une mémoire existante", "replace an existing memory"))

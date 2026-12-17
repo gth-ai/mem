@@ -85,6 +85,17 @@ main { height: calc(100vh - var(--head)); }
 .chip.agent::before { content: ""; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--other); }
 .chip.claude::before { background: var(--series-1); } .chip.codex::before { background: var(--series-2); }
 .chip.agy::before, .chip.antigravity::before { background: var(--series-3); } .chip.grok::before { background: var(--series-4); } .chip.gemini::before { background: var(--series-5); }
+.qualification { display: inline-block; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--sunken);
+  padding: 2px 8px; border-radius: 6px; overflow-wrap: anywhere; }
+.qualification.ok { background: var(--ok-soft); color: var(--ok); }
+.qualification.warn { background: var(--warn-soft); color: var(--warn); }
+.item .qualification { margin: 4px 0 2px; }
+.qualification-details { margin-bottom: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.qualification-details p { margin: 6px 0 0; }
+.qualification-details dl { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 0; }
+.qualification-details dl > div { display: flex; flex-wrap: wrap; gap: 0 6px; margin-top: 4px; }
+.qualification-details dt { color: var(--muted); }
+.qualification-details dd { margin: 0; }
 .reader { padding: 30px clamp(20px, 4vw, 56px) 80px; }
 .reader .inner { max-width: 74ch; }
 .reader h1 { margin: 0 0 8px; font-size: 26px; line-height: 1.2; letter-spacing: -0.015em; overflow-wrap: anywhere; }

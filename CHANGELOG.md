@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.0
+
+- Mark observations, hypotheses and decisions in Markdown. Record a source and optional expiry. Verification is tied to the checked content and its date.
+- Keep custom metadata during updates and flag disputed, expired and changed claims across startup, search, MCP, indexes and the local hub.
+- Preserve the beginning and end of long answers with an explicit warning when an excerpt is incomplete.
+
 ## 2.1.0
 
 - Monitor local agent processes on macOS and Linux with `mem monitor` or **Live** in `mem ui`. Optional sampling every 15 seconds tracks CPU, memory, child processes and alerts with a rolling 24-hour history excluded from sync.
