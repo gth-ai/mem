@@ -9,33 +9,43 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand">
-    <span class="mark" aria-hidden="true"></span>
-    <div>
-      <strong data-en="Shared memory">Mémoire partagée</strong>
-      <span class="sub" id="counts" data-en="loading">chargement</span>
-    </div>
+  <a class="brand" href="#apercu" aria-label="mem · Aperçu" data-en-aria-label="mem · Overview">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M8 10 16 23 25 8Z" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <circle cx="8" cy="10" r="4"/><circle cx="25" cy="8" r="3.5"/><circle cx="16" cy="23" r="4.5"/>
+    </svg>
+    <strong>mem</strong>
+    <span id="counts" data-en="Loading">Chargement</span>
+  </a>
+  <label class="search">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+    <span class="visually-hidden" data-en="Memories and conversations">Mémoires et conversations</span>
+    <input id="q" type="search" placeholder="Rechercher" data-en-placeholder="Search" autocomplete="off" spellcheck="false" aria-keyshortcuts="/">
+    <kbd aria-hidden="true">/</kbd>
+  </label>
+  <div class="tools">
+    <a class="pill" id="health" href="#agents" title="État du branchement des agents" data-en-title="Agents' connection status" data-en="Checking">Vérification</a>
+    <button class="ghost" id="refresh" type="button" title="Actualiser le hub" data-en-title="Refresh the hub">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-.8 6M20 4v6h-6"/></svg>
+      <span class="visually-hidden" data-en="Refresh">Actualiser</span>
+    </button>
+    <button id="before-acting" type="button" class="primary-check" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.8 5v6c0 5 3.4 8.8 8.2 11 4.8-2.2 8.2-6 8.2-11V5Z"/><path d="m8.5 11.8 2.5 2.4 4.8-5"/></svg>
+      <span data-en="Before acting">Avant d’agir</span>
+    </button>
   </div>
   <nav class="tabs" aria-label="Vues" data-en-aria-label="Views">
     <a href="#apercu" data-view="apercu" data-en="Overview">Aperçu</a>
     <a href="#direct" data-view="direct"><span data-en="Live">En direct</span><span id="nav-now" hidden></span></a>
+    <a href="#activite" data-view="activite" data-en="Activity">Activité</a>
     <a href="#fils" data-view="fils" data-en="Threads">Fils</a>
+    <a href="#relais" data-view="relais" data-en="Handoffs">Relais</a>
+    <a href="#memoires" data-view="memoires" data-en="Memories">Mémoires</a>
     <a href="#qualite" data-view="qualite" data-en="Review">Qualité</a>
     <a href="#reseau" data-view="reseau" data-en="Network">Réseau</a>
-    <a href="#memoires" data-view="memoires" data-en="Memories">Mémoires</a>
-    <a href="#activite" data-view="activite" data-en="Activity">Activité</a>
     <a href="#agents" data-view="agents">Agents</a>
-    <a href="#relais" data-view="relais" data-en="Handoffs">Relais</a>
+    <select id="view-select" aria-label="Changer de vue" data-en-aria-label="Switch view"></select>
   </nav>
-  <div class="tools">
-    <label class="search">
-      <span class="visually-hidden" data-en="Memories and conversations">Mémoires et conversations</span>
-      <input id="q" type="search" placeholder="Mémoires et conversations" data-en-placeholder="Memories and conversations" autocomplete="off" spellcheck="false">
-      <kbd>/</kbd>
-    </label>
-    <a class="pill" id="health" href="#agents" title="État du branchement des agents" data-en-title="Agents' connection status" data-en="checking">vérification</a>
-    <button class="ghost" id="refresh" type="button" title="Relire le hub" data-en-title="Reload the hub" data-en="Refresh">Actualiser</button>
-  </div>
 </header>
 
 <main>
@@ -86,7 +96,7 @@
     <div class="pagehead">
       <div>
         <h1 data-en="Hub overview">Aperçu du hub</h1>
-        <p class="lede" data-en="What the shared memory holds, and how the agents hand work over through it.">Ce que contient la mémoire commune, et comment les agents se relaient dessus.</p>
+        <p class="lede" data-en="Find the memories and projects your agents are working on.">Retrouve les mémoires et les projets sur lesquels tes agents travaillent.</p>
       </div>
     </div>
     <a id="ov-now" href="#direct" class="card" hidden></a>
@@ -182,7 +192,7 @@
     <div class="pagehead">
       <div>
         <h1 data-en="Handoff notes">Notes de relais</h1>
-        <p class="lede" data-en="What an agent left for the next one before leaving unfinished work.">Ce qu'un agent a laissé pour le suivant avant de quitter un travail inachevé.</p>
+        <p class="lede" data-en="Pick up the next step and check project decisions before resuming.">Retrouve la prochaine étape et vérifie les décisions du projet avant de reprendre.</p>
       </div>
     </div>
     <div id="relais"></div>

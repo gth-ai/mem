@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.1
+
+- The hub separates navigation from search and actions. Use a compact view switcher on small screens. Handoffs now show a timeline with the project and agent.
+- Open **Before acting** from the toolbar in all nine hub views, from a handoff or from the details of a live session linked to a project.
+- Find a project or global memory by title, file name or folder. Check an open memory directly or choose another one. The check leaves the note unchanged and never executes an action.
+
 ## 2.5.0
 
 - Check a memory before explaining, testing, changing, publishing or deleting with `mem check`, **Before acting** in the hub or the read-only MCP tool `memoire_verifier`.

@@ -37,13 +37,17 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.5.0
+## Nouveautés de la v2.5.1
 
-Une règle vérifiée en préproduction s’applique-t-elle en production ? Dans **Mémoires**, ouvre une fiche et choisis **Avant d’agir**. Indique l’usage et la cible. Le hub signale les écarts et précise quoi vérifier. Dans le terminal, essaie `mem check seuil --use modify --target production`.
+Le bouton **Avant d’agir** reste visible dans la barre du hub, quelle que soit la vue. Choisis une fiche de projet ou une fiche globale, indique l’usage prévu et précise la cible si nécessaire. Le hub te dit quoi vérifier sans modifier la fiche ni déclencher d’action.
 
-L’origine, sa révision et le périmètre sont facultatifs. La reprise courte reste limitée à 900 caractères. Le contrôle intervient à la demande, sans service supplémentaire. Il ne déclenche aucune action et ne vaut jamais autorisation.
+![Le bouton Avant d’agir dans la barre du hub et sur chaque note de relais](docs/img/handoffs-fr.jpg)
 
-**[Guide v2.5.0 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
+Une règle vérifiée en préproduction s’applique-t-elle en production ? Dans le hub, choisis **Modifier** et saisis `production`. Dans le terminal, la commande équivalente pour la fiche du guide est `mem check seuil-v2 --use modify --target production`.
+
+L’origine, sa révision et le périmètre restent facultatifs. La reprise courte tient en 900 caractères. Le contrôle se fait à la demande, sans service supplémentaire. Un avis ne vaut jamais autorisation.
+
+**[Guide v2.5.1 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 

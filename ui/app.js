@@ -22,10 +22,10 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
-async function api(path, params) {
+async function api(path, params, signal) {
   const url = new URL(path, location.origin);
   for (const [k, v] of Object.entries(params || {})) url.searchParams.set(k, v);
-  const r = await fetch(url, { cache: "no-store" });
+  const r = await fetch(url, { cache: "no-store", signal });
   if (!r.ok) throw new Error(t("Lecture impossible (", "Cannot read (") + r.status + ")");
   return r.json();
 }
@@ -247,36 +247,71 @@ function postMemory(url, payload, signal) {
   });
 }
 
-// Request guidance only for the use and target explicitly chosen in this dialog.
-function checkMemory(m) {
-  if (!m.reviewable || !m.revision || document.querySelector(".ctl-dialog")) return;
-  const levels = {
-    context:t("Pour information", "For context"), verify:t("À vérifier", "Check first"),
-    stop:t("Point bloquant", "Stop"), matched:t("Relevés concordants", "Matching observations")
-  };
-  const use = h("select", {name:"use", required:true},
-    h("option", {value:"", text:t("Choisir un usage", "Choose a use")}),
-    h("option", {value:"explain", text:t("Expliquer une décision", "Explain a decision")}),
-    h("option", {value:"test", text:t("Tester en environnement isolé", "Test in isolation")}),
-    h("option", {value:"modify", text:t("Modifier", "Modify")}),
-    h("option", {value:"publish", text:t("Publier", "Publish")}),
-    h("option", {value:"delete", text:t("Supprimer", "Delete")}));
+// Pick only from the existing overview. Ask the server for one exact, current note
+// before showing its uses. Never search the session transcripts in this dialog.
+function checkChoices(overview, folder) {
+  const normalize = s => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  const stores = overview.stores.filter(s => s.group === "global" || s.group === "projets");
+  const matches = folder ? stores.filter(s => s.real === folder || s.label === folder) : [];
+  const items = stores.flatMap(s => s.memories.filter(m => m.qualification?.state !== "invalid").map(m => ({
+    m, store:s, key:normalize([m.title, m.stem + ".md", s.label, storeName(s.label), m.desc].join(" "))
+  }))).sort((a, b) => b.m.mtime - a.m.mtime);
+  return {stores, selected:matches.length === 1 ? matches[0].dir : "",
+    filter(dir, query) {
+      const words = normalize(query).split(/\s+/).filter(Boolean);
+      return items.filter(row => (!dir || row.store.dir === dir) && words.every(word => row.key.includes(word)));
+    }};
+}
+
+function openCheckPicker({folder, memory} = {}) {
+  if (document.querySelector(".ctl-dialog")) return;
+  if (!state.overview) {
+    toast(t("Les mémoires sont indisponibles. Actualise le hub.", "Memories unavailable. Refresh the hub."));
+    return;
+  }
+  const opener = document.activeElement;
+  const choices = checkChoices(state.overview, folder);
+  const query = h("input", {type:"search", placeholder:t("Titre, fichier ou dossier", "Title, file or folder"),
+    "aria-label":t("Chercher une mémoire", "Find a memory"), autocomplete:"off", spellcheck:"false"});
+  const scope = h("select", {"aria-label":t("Dossier", "Folder")},
+    h("option", {value:"", text:t("Tous les dossiers", "All folders")}),
+    choices.stores.map(s => h("option", {value:s.dir, text:storeName(s.label)})));
+  scope.value = choices.selected;
+  const status = h("p", {role:"status", class:"picker-status"});
+  const list = h("div", {class:"choice-list"});
+  const fallback = h("p", {class:"picker-hint", hidden:!folder || !!choices.selected,
+    text:t("Aucun dossier associé avec certitude. Choisis le dossier de la fiche.",
+           "No exact folder match. Choose the folder containing the memory.")});
+  const picker = h("section", {class:"check-choices"},
+    h("h3", {text:t("Quelle mémoire veux-tu vérifier ?", "Which memory do you want to check?")}),
+    fallback, h("div", {class:"choice-search"}, query, scope), status, list);
+  const selected = h("div", {class:"chosen-memory"});
+  const change = h("button", {class:"ghost", type:"button", onclick:choose},
+    t("Changer de fiche", "Change memory"));
+  const usages = [
+    ["explain", t("Expliquer", "Explain")], ["test", t("Tester en isolation", "Test in isolation")],
+    ["modify", t("Modifier", "Modify")], ["publish", t("Publier", "Publish")], ["delete", t("Supprimer", "Delete")]
+  ];
+  const use = h("fieldset", {class:"check-uses"}, h("legend", {text:t("Usage prévu", "Intended use")}),
+    usages.map(([value, label]) => h("label", {}, h("input", {type:"radio", name:"use", value, required:true}),
+      h("span", {text:label}))));
   const target = h("input", {type:"text", name:"target", maxlength:120, autocomplete:"off",
-    placeholder:t("Par exemple staging, sans secret", "E.g. staging, without secrets")});
-  const targetField = h("label", {hidden:true}, t("Cible exacte (obligatoire)", "Exact target (required)"), target);
+    placeholder:t("Par exemple production, sans secret", "E.g. production, without secrets")});
+  const targetField = h("label", {class:"target-field", hidden:true}, t("Cible exacte", "Exact target"), target);
   const result = h("div", {role:"status", "aria-atomic":"true"});
   const ask = h("button", {type:"submit", class:"ctl-apply"}, t("Demander un avis", "Get guidance"));
-  const close = h("button", {type:"button", class:"ghost", onclick:() => box.close()}, t("Fermer", "Close"));
-  const box = h("dialog", {class:"ctl-dialog review-dialog", "aria-labelledby":"check-heading",
-    "aria-describedby":"check-memory check-intro"},
-    h("h2", {id:"check-heading", text:t("Avant d’agir", "Before acting")}),
-    h("form", {onsubmit:check},
-      h("div", {class:"ctl-body"}, h("strong", {id:"check-memory", text:m.title}),
-        h("small", {id:"check-intro", text:t("Cet avis ne déclenche aucune action.", "This check does not perform any action.")}),
-        h("fieldset", {class:"review-fields"}, h("label", {}, t("Usage prévu", "Intended use"), use), targetField),
-        result),
-      h("div", {class:"ctl-footer"}, close, ask)));
-  let pending;
+  const form = h("form", {hidden:true, onsubmit:check},
+    h("div", {class:"ctl-body"}, h("div", {class:"check-summary"}, selected, change),
+      use, targetField, result),
+    h("div", {class:"ctl-footer"}, ask));
+  const dismiss = h("button", {type:"button", class:"ghost dismiss", onclick:() => box.close(),
+    "aria-label":t("Fermer", "Close")}, "×");
+  const box = h("dialog", {class:"ctl-dialog review-dialog before-dialog", "aria-labelledby":"check-heading",
+    "aria-describedby":"check-intro"},
+    h("div", {class:"check-head"}, h("h2", {id:"check-heading",text:t("Avant d’agir", "Before acting")}), dismiss),
+    h("p", {id:"check-intro",text:t("Cet avis ne déclenche aucune action.", "This check does not perform any action.")}),
+    picker, form);
+  let pending, note;
   function reset() {
     pending?.abort();
     pending = null;
@@ -284,16 +319,92 @@ function checkMemory(m) {
     target.setCustomValidity("");
     result.replaceChildren();
   }
+  function renderChoices() {
+    reset();
+    const rows = choices.filter(scope.value, query.value);
+    list.replaceChildren();
+    list.scrollTop = 0;
+    status.textContent = rows.length ? plural(rows.length, t("fiche", "memory"), t("fiches", "memories")) :
+      t("Aucune fiche trouvée.", "No memories found.");
+    if (!rows.length && (query.value || scope.value)) {
+      list.append(h("button", {type:"button", class:"ghost", onclick:() => {
+        query.value = scope.value = "";
+        choose();
+      }}, t("Voir toutes les fiches", "Show all memories")));
+    } else if (!rows.length) {
+      list.append(h("p", {text:t("Ajoute une mémoire de projet ou une mémoire globale pour commencer.",
+                                "Add a project or global memory to get started.")}));
+    }
+    for (const {m,store} of rows) {
+      list.append(h("button", {type:"button", class:"choice", onclick:() => read(m.path)},
+        h("span", {class:"choice-title", text:m.title}),
+        h("span", {class:"choice-source", text:storeName(store.label) + " · " + m.stem + ".md"}),
+        qualificationBadge(m.qualification)));
+    }
+  }
+  function choose() {
+    note = null;
+    picker.hidden = false;
+    form.hidden = true;
+    form.reset();
+    targetField.hidden = true;
+    target.required = false;
+    renderChoices();
+    box.scrollTop = 0;
+    query.focus();
+  }
+  async function read(path) {
+    reset();
+    const request = pending = new AbortController();
+    status.textContent = t("Ouverture de la fiche…", "Opening memory…");
+    try {
+      const m = await api("/api/memory", {path}, request.signal);
+      if (pending !== request || !box.open) return;
+      if (m.path !== path || !m.reviewable || !m.revision) {
+        status.textContent = t("Cette fiche est en lecture seule. Choisis une autre fiche.",
+                               "This memory is read-only. Choose another one.");
+        return;
+      }
+      showNote(m);
+    } catch (e) {
+      if (pending === request) status.textContent = t("Fiche indisponible. Actualise le hub ou choisis une autre fiche.",
+                                                     "Memory unavailable. Refresh the hub or pick another memory.");
+    }
+  }
+  function showNote(m) {
+    reset();
+    note = m;
+    const store = choices.stores.find(s => s.memories.some(row => row.path === m.path));
+    selected.replaceChildren(h("strong", {text:m.title}),
+      h("small", {text:(store ? storeName(store.label) + " · " : "") + m.stem + ".md"}),
+      h("small", {text:m.qualification?.scope ? t("Périmètre · ", "Scope · ") + m.qualification.scope : ""}));
+    picker.hidden = true;
+    form.hidden = false;
+    box.scrollTop = 0;
+    $("input", use).focus();
+  }
+  query.oninput = renderChoices;
+  scope.onchange = () => { fallback.hidden = true; renderChoices(); };
+  query.onkeydown = e => {
+    if (e.key === "ArrowDown" || (e.key === "Enter" && !e.isComposing)) {
+      e.preventDefault();
+      $("button", list)?.focus();
+    }
+  };
   use.onchange = () => {
     reset();
-    target.required = ["modify", "publish", "delete"].includes(use.value);
+    target.required = ["modify","publish","delete"].includes(form.elements.use.value);
     targetField.hidden = !target.required;
     target.value = "";
   };
   target.oninput = reset;
+  const levels = {
+    context:t("Pour information", "For context"), verify:t("À vérifier", "Check first"),
+    stop:t("Point bloquant", "Stop"), matched:t("Relevés concordants", "Matching observations")
+  };
   async function check(event) {
     event.preventDefault();
-    if (pending || !box.open) return;
+    if (pending || !box.open || !note) return;
     if (target.required && !target.value.trim()) {
       target.setCustomValidity(t("Précise la cible.", "Enter a target."));
       target.reportValidity();
@@ -304,8 +415,8 @@ function checkMemory(m) {
     result.replaceChildren(h("p", {text:t("Vérification…", "Checking…")}));
     const unavailable = t("Avis indisponible. Rouvre la fiche et réessaie.", "Guidance unavailable. Reopen the memory and try again.");
     try {
-      const response = await postMemory("/api/check", {path:m.path, revision:m.revision,
-        use:use.value, target:target.value.trim()}, request.signal);
+      const response = await postMemory("/api/check", {path:note.path, revision:note.revision,
+        use:form.elements.use.value, target:target.value.trim()}, request.signal);
       const data = await response.json();
       if (pending !== request || !box.open) return;
       if (!response.ok || data.error || !Object.hasOwn(levels, data.level) || !data.message) {
@@ -315,12 +426,16 @@ function checkMemory(m) {
       const warn = ["verify", "stop"].includes(data.level);
       result.replaceChildren(h("div", {class:warn ? "check-result ctl-warning" : "check-result"},
         h("strong", {text:levels[data.level]}),
-        data.current && data.current !== m.stem && h("p", {text:t("Fiche actuelle · ", "Current memory · ") + data.current}),
+        data.current && data.current !== note.stem && h("p", {text:t("Fiche actuelle · ", "Current memory · ") + data.current}),
         h("p", {text:data.message}), data.next && h("p", {text:data.next})));
     } catch (e) {
       if (pending === request && box.open) result.replaceChildren(h("p", {class:"ctl-warning", text:unavailable}));
     } finally {
-      if (pending === request) { pending = null; ask.disabled = false; }
+      if (pending === request) {
+        pending = null;
+        ask.disabled = false;
+        result.scrollIntoView({block:"nearest"});
+      }
     }
   }
   const leave = () => box.close();
@@ -329,10 +444,12 @@ function checkMemory(m) {
     reset();
     window.removeEventListener("hashchange", leave);
     box.remove();
+    if (!opener?.isConnected || !opener.getClientRects().length) $("#before-acting").focus();
   }, {once:true});
   document.body.append(box);
   box.showModal();
-  use.focus();
+  if (memory?.reviewable && memory.revision) showNote(memory);
+  else choose();
 }
 
 // Keep the exact revisions shown to the reviewer through the confirmation step.
@@ -558,10 +675,11 @@ function readerWelcome() {
     h("div", { class: "pathrow" }, h("code", { text: tilde(o.hub) }), copyButton(o.hub, t("Chemin du hub", "Hub path")))));
 }
 
-let memoryRequest = 0;
+let memoryRequest = 0, readerNote = null;
 
 async function openMemory(path) {
   const request = ++memoryRequest;
+  readerNote = null;
   state.mem = path;
   document.body.classList.add("reading");
   if (currentView() !== "memoires") location.hash = "#memoires";
@@ -570,6 +688,7 @@ async function openMemory(path) {
   try {
     const m = await api("/api/memory", { path });
     if (state.mem !== path || request !== memoryRequest) return;
+    readerNote = m;
     const store = state.overview.stores.find(s => s.memories.some(x => x.path === path));
     const inner = h("div", { class: "inner" },
       h("button", { class: "ghost back", type: "button", onclick: closeReader }, t("Retour à la liste", "Back to the list")),
@@ -582,10 +701,12 @@ async function openMemory(path) {
         m.type ? h("span", { class: "chip", text: typeName(m.type) }) : null,
         m.author ? h("span", { class: "chip agent " + m.author.toLowerCase(), text: t("notée par ", "noted by ") + agentName(m.author) }) : null,
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
-      m.reviewable && m.revision && h("div", {class:"review-actions"},
+      m.reviewable && m.revision ? h("div", {class:"review-actions"},
+        h("button", {type:"button", class:"ghost check-button", "aria-haspopup":"dialog", onclick:() => openCheckPicker({memory:m})}, t("Avant d’agir", "Before acting")),
         h("button", {type:"button", class:"ghost review-button", onclick:() => reviewMemory(m)}, t("Réviser la fiche", "Review memory")),
-        h("button", {type:"button", class:"ghost check-button", "aria-haspopup":"dialog", onclick:() => checkMemory(m)}, t("Avant d’agir", "Before acting")),
-        h("a", {href:"#qualite"}, t("Voir les signalements", "View review queue"))),
+        h("a", {href:"#qualite"}, t("Voir les signalements", "View review queue"))) :
+        h("div", {class:"read-only-note"}, t("Lecture seule. Le contrôle s’applique aux fiches de projet et aux fiches globales compatibles.",
+                                            "Read only. Checks are available for eligible project and global memories.")),
       h("div", { class: "pathrow" }, h("code", { text: tilde(m.path) }), copyButton(m.path, t("Chemin", "Path"))),
       versionPanel(m), markdown(stripFrontmatter(m.text)));
     box.replaceChildren(inner);
@@ -755,15 +876,42 @@ async function loadRelais() {
   try {
     const d = await api("/api/handoffs");
     if (!d.notes.length) {
-      box.replaceChildren(h("div", { class: "card empty" }, t("Aucune note de relais pour l'instant. Un agent en laisse une avec ", "No handoff note yet. An agent leaves one with "),
-        h("code", { text: t("mem handoff \"état, prochaine étape, points bloquants\"", "mem handoff \"state, next step, blockers\"") }), "."));
+      box.replaceChildren(h("div", { class:"empty", role:"status" },
+        t("Aucun relais pour le moment. Pour laisser une note au prochain agent, utilise ",
+          "No handoffs yet. To leave a note for the next agent, use "),
+        h("code", { text:t("mem handoff \"état, prochaine étape, blocages\"", "mem handoff \"status, next step, blockers\"") }), "."));
       return;
     }
-    box.replaceChildren(h("div", { class: "card" }, d.notes.map(n => h("div", { class: "note" },
-      h("div", { class: "meta" }, h("span", { class: "chip agent " + n.agent.toLowerCase().split(" ")[0], text: n.agent }), h("span", { text: ago(n.ts) }), n.session && h("code", { text: n.session.slice(0,8) }),
-        HubLinks.session({agent:agentKey(n.agent), id:n.session})),
-      h("div", { class: "w", text: tilde(n.where) }), h("p", { text: n.text })))));
-  } catch (e) { box.replaceChildren(h("div", { class: "empty", text: e.message })); }
+    const day = new Intl.DateTimeFormat(LOCALE, {day:"numeric", month:"short", year:"numeric"});
+    const hour = new Intl.DateTimeFormat(LOCALE, {hour:"2-digit", minute:"2-digit"});
+    box.replaceChildren(h("ol", {class:"handoffs", role:"list"}, d.notes.map(n => {
+      const path = tilde(n.where);
+      const project = path === "~" ? t("Dossier personnel", "Home folder")
+        : path.split(/[\\/]/).filter(Boolean).pop() || path || t("Dossier inconnu", "Unknown folder");
+      const date = new Date(n.ts * 1000);
+      const agent = agentKey(n.agent);
+      const check = t("Avant d’agir", "Before acting");
+      return h("li", {class:"note"},
+        n.ts ? h("time", {datetime:date.toISOString(), title:ago(n.ts)},
+          h("span", {text:day.format(date)}), h("span", {text:hour.format(date)}))
+          : h("span", {class:"undated", text:t("Sans date", "Undated")}),
+        h("div", {class:"note-body"},
+          h("div", {class:"note-heading"}, h("h2", {text:project}),
+            h("span", {class:"chip agent " + (Object.hasOwn(SERIES, agent) ? agent : "other"),
+              text:n.agent || t("Agent inconnu", "Unknown agent")}), HubLinks.session({agent, id:n.session})),
+          h("p", {text:n.text}),
+          h("div", {class:"note-source"}, path !== project && h("span", {text:path}),
+            n.session && h("span", {title:n.session, text:"Session " + n.session.slice(0,8)}))),
+        h("button", {type:"button", class:"ghost note-check", "aria-haspopup":"dialog",
+          "aria-label":check + " · " + project,
+          title:t("Choisir une fiche pour ", "Choose a memory for ") + project,
+          onclick:() => openCheckPicker({folder:n.where})}, check));
+    })));
+  } catch {
+    box.replaceChildren(h("div", {class:"empty", role:"status"},
+      t("Impossible de charger les relais. ", "Could not load handoffs. "),
+      h("button", {class:"ghost", type:"button", onclick:loadRelais}, t("Réessayer", "Retry"))));
+  }
 }
 
 // ───────── vue Aperçu : chiffres et graphes ─────────
@@ -1273,11 +1421,11 @@ const HubLinks = (() => {
 
 function showView() {
   const v = currentView(), args = viewArgs();
+  $("#view-select").value = v;
   for (const name of VIEWS) $("#view-" + name).hidden = name !== v;
   for (const a of document.querySelectorAll(".tabs a")) {
     if (a.dataset.view === v) {
       a.setAttribute("aria-current", "page");
-      a.scrollIntoView({block:"nearest", inline:"nearest"});
     } else a.removeAttribute("aria-current");
   }
   if (v === "direct") {
@@ -1325,6 +1473,30 @@ async function refreshAll(announce) {
   }
 }
 
+// Use the same routes and translated labels at every width.
+const viewIcons = {
+  apercu: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  direct: "M2 12h5l3-9 4 18 3-9h5",
+  activite: "M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2",
+  fils: "M5 7v10M5 7a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5M5 22a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5M5 11c0 4 14 0 14 6M19 22a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5",
+  relais: "M3 7h17l-4-4m4 4-4 4m5 6H4l4-4m-4 4 4 4",
+  memoires: "M3 4h5v16H3zM8 4h5v16H8zM14 5l4-1 4 15-4 1z",
+  qualite: "M4 4h16v16H4zM8 12l3 3 5-6",
+  reseau: "M5 9a3 3 0 1 0 0-6 3 3 0 1 0 0 6M19 9a3 3 0 1 0 0-6 3 3 0 1 0 0 6M12 21a3 3 0 1 0 0-6 3 3 0 1 0 0 6M8 6h8M6 9l4 6m8-6-4 6",
+  agents: "M4 7h16v12H4zM12 3v4M2 11v4m20-4v4M9 11v2m6-2v2m-6 3h6"
+};
+for (const link of document.querySelectorAll(".tabs a")) {
+  const view = link.dataset.view;
+  $("#view-select").append(h("option", {value:view, text:link.textContent}));
+  link.prepend(svgEl("svg", {"aria-hidden":"true", viewBox:"0 0 24 24"}, svgEl("path", {d:viewIcons[view]})));
+}
+$("#view-select").onchange = e => { location.hash = "#" + e.target.value; };
+$("#before-acting").onclick = () => {
+  const reading = currentView() === "memoires" && $("#reader").getClientRects().length > 0;
+  const memory = reading && readerNote?.path === state.mem ? readerNote : null;
+  const folder = currentView() === "memoires" && !state.query && state.store !== "tous" ? state.store : "";
+  openCheckPicker({folder, memory});
+};
 $("#q").addEventListener("input", onSearch);
 $("#refresh").addEventListener("click", () => refreshAll(true));
 window.addEventListener("hashchange", showView);

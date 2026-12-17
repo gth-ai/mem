@@ -300,14 +300,25 @@ const Live = (() => {
     const matching = agent ? [] : sessions.filter(s => matches(s, "agent", g.agent));
     const links = agent ? HubLinks.links(g) : matching.length && g.kind === "shared" ?
       h("a", {class:"live-link", href:route("direct", {agent:g.agent})}, t("Voir les sessions", "View sessions") + " (" + matching.length + ")") : null;
-    const meta = [g.title && project(g), g.host, activity(g)].filter(Boolean).join(" · ");
+    // Use only the memory folder resolved by the hub. The displayed project
+    // name can be a basename shared by several unrelated directories.
+    if (agent && g.store && links) {
+      const check = t("Avant d’agir", "Before acting");
+      links.append(h("button", {class:"ghost live-check", type:"button", "aria-haspopup":"dialog",
+        "aria-label":check + " · " + storeName(g.store),
+        title:t("Choisir une fiche dans ", "Choose a memory in ") + storeName(g.store),
+        onclick:() => openCheckPicker({folder:g.store})}, check));
+    }
+    const folder = g.title && project(g) || (!g.project && g.store && storeName(g.store));
+    const meta = [g.host, activity(g)].filter(Boolean).join(" · ");
     const id = groupKey(base);
     return h("article", {class:"card live-group", id, "aria-labelledby":id + "-title"},
       h("div", {class:"live-overview"},
         h("div", {class:"live-task"},
           agent && h("div", {class:"live-meta"},
             h("span", {class:"chip agent " + g.agent}, groupName(g)),
-            h("span", {class:"state " + (g.state === "active" ? "ok" : "")}, states[g.state])),
+            folder && h("strong", {class:"live-project"}, folder),
+            h("span", {class:"state " + (g.state === "active" ? "ok" : g.state === "suspect" ? "bad" : "")}, states[g.state])),
           h("h3", {id:id + "-title"}, label),
           h("p", {}, agent ? meta : role(g))),
         h("div", {class:"live-cost"}, cost(memory(g.rss), t("Mémoire", "Memory")), cost(share(g), t("Processeur", "CPU")))),

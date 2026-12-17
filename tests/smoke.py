@@ -164,6 +164,13 @@ def main():
                 time.sleep(0.5)
         check("page serves the overview", ok and "acme-api" in body and "photo-app" in body, (r.stdout, r.stderr, body[:400]))
         if ok:
+            with urllib.request.urlopen("http://127.0.0.1:%s/" % PORT, timeout=5) as page:
+                markup = page.read().decode("utf8")
+            header = markup.partition("<header")[2].partition("</header>")[0]
+            check("the shared header exposes the check and mobile navigation in both languages",
+                  'id="before-acting"' in header and 'aria-haspopup="dialog"' in header
+                  and 'data-en="Before acting">Avant d’agir' in header and 'id="view-select"' in header
+                  and header.count('data-view="') == 9)
             from urllib.parse import urlencode
             def api(endpoint, **params):
                 url = "http://127.0.0.1:%s/api/%s?%s" % (PORT, endpoint, urlencode(params))

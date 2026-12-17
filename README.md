@@ -37,13 +37,17 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
-## New in v2.5.0
+## New in v2.5.1
 
-Does a rule checked on staging also apply to production? In **Memories**, open a note and choose **Before acting**. Select a use and target to see what differs and what to check next. In a terminal, try `mem check rate --use modify --target production`.
+The **Before acting** button stays visible in the hub toolbar in every view. Choose a project or global memory, select the intended use and enter a target if needed. The hub tells you what to check without editing the note or taking any action.
 
-Origin, revision and scope are optional. Short handovers still fit in 900 characters. Checks run on demand without an extra service. They never perform or authorize an action.
+![Before acting in the hub toolbar and beside each handoff](docs/img/handoffs-en.jpg)
 
-**[v2.5.0 guide and upgrade instructions](docs/v2.md)** · [Worked example](docs/v2.md#check-a-decision-before-use) · [Changelog](CHANGELOG.md)
+Does a rule checked on staging also apply to production? In the hub, choose **Modify** and enter `production`. For the example in the guide, the equivalent terminal command is `mem check rate-v2 --use modify --target production`.
+
+Origin, revision and scope remain optional. Short handovers still fit in 900 characters. Checks run on demand without an extra service. The result never grants permission.
+
+**[v2.5.1 guide and upgrade instructions](docs/v2.md)** · [Worked example](docs/v2.md#check-a-decision-before-use) · [Changelog](CHANGELOG.md)
 
 ## Follow a task across agents
 
