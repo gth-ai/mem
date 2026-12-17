@@ -48,8 +48,17 @@ STOP = set(("de du des avec et un une le les la en ce que qui nos notre mes ton 
             "projet project systeme system").split())
 
 
+# Common accents following NFKD. U+034F has combining class zero.
+_ACCENTS = re.compile(r"[\u0300-\u034e\u0350-\u036f]+")
+
+
 def normalize(text):
-    return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c))
+    if text.isascii():
+        return text.casefold()
+    folded = _ACCENTS.sub("", unicodedata.normalize("NFKD", text.casefold()))
+    if folded.isascii():
+        return folded
+    return "".join(c for c in folded if not unicodedata.combining(c))
 
 
 def tokens(text):

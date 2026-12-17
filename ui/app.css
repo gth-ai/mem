@@ -105,6 +105,10 @@ main { height: calc(100vh - var(--head)); }
 .review-fields label:not([hidden]) { display: block; font-size: 13px; font-weight: 600; margin-top: 10px; }
 .review-fields select, .review-fields input { background: var(--bg); color: var(--ink); border: 1px solid var(--line);
   border-radius: 7px; display: block; width: 100%; min-width: 0; min-height: 36px; margin: 3px 0; font: 14px var(--sans); padding: 6px 8px; }
+.review-fields details { margin-top: 12px; border-top: 1px solid var(--line); }
+.review-fields summary { cursor: pointer; color: var(--accent); padding: 10px 0 4px; font-size: 13px; font-weight: 600; }
+.check-result { margin-top: 16px; padding: 9px 12px; background: var(--sunken); border-radius: 7px; }
+.ctl-body .check-result p { margin: 5px 0 0; }
 .review-dialog [hidden] { display: none; }
 .review-preview dl { background: var(--sunken); padding: 10px 12px; border-radius: 8px; }
 .review-preview dl > div { display: flex; gap: 4px 12px; flex-wrap: wrap; justify-content: space-between; }
@@ -115,7 +119,7 @@ main { height: calc(100vh - var(--head)); }
 @media (max-width: 520px) {
   .review-dialog.ctl-dialog { padding: 16px; }
   .review-fields select, .review-fields input { font-size: 16px; }
-  .review-dialog .ctl-footer button, .review-button { min-height: 40px; }
+  .review-dialog .ctl-footer button, .review-actions .ghost { min-height: 40px; }
 }
 @media (prefers-color-scheme: dark) { .review-fields input { color-scheme: dark; } }
 .reader { padding: 30px clamp(20px, 4vw, 56px) 80px; }

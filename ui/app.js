@@ -199,6 +199,11 @@ const reviewStates = {
   superseded: t("Remplacée", "Superseded"), expired: t("Expirée", "Expired"),
   changed: t("À revérifier", "Check again"), invalid: t("Qualification invalide", "Invalid metadata")
 };
+const sourceDetails = [
+  ["scope", t("Périmètre", "Scope"), t("Cible précise, par exemple staging", "Exact target, e.g. staging")],
+  ["origin", t("Origine", "Origin"), t("Identifiant stable de la source initiale", "Stable ID of the original source")],
+  ["source_revision", t("Révision de la source", "Source revision"), t("Référence courte, par exemple v3", "Short reference, e.g. v3")]
+];
 
 function qualificationLabel(q) {
   if (!q || ((!q.state || q.state === "unverified") && !q.kind && !q.source && !q.expires && !q.verified_on && !q.replacement)) return "";
@@ -216,7 +221,7 @@ function qualificationBadge(q) {
 
 function qualificationDetails(q) {
   const badge = qualificationBadge(q);
-  if (!badge && !q?.notice && !q?.target) return null;
+  if (!badge && !q?.notice && !q?.target && !sourceDetails.some(([key]) => q?.[key])) return null;
   const field = (label, value) => value ? h("div", {}, h("dt", {text:label}), h("dd", {text:value})) : null;
   const notes = {
     changed: t("Le contenu a changé depuis sa vérification. Vérifie la source avant de réutiliser cette information.",
@@ -230,8 +235,104 @@ function qualificationDetails(q) {
     q.target && h("button", {type:"button", class:"reference", onclick:() => openMemory(q.target)},
       t("Ouvrir la mémoire actuelle", "Open current memory")),
     h("dl", {}, field(t("Source", "Source"), q.source),
+      sourceDetails.map(([key, label]) => field(label, q[key])),
       field(q.state === "verified" ? t("Vérifiée le", "Verified on") : t("Vérification passée", "Previous check"), q.verified_on),
       field(t("Échéance", "Expires"), q.expires), !q.target && field(t("Remplacée par", "Replaced by"), q.replacement)));
+}
+
+function postMemory(url, payload, signal) {
+  return fetch(url, {
+    method:"POST", mode:"same-origin", cache:"no-store", redirect:"error", signal,
+    headers:{"Content-Type":"application/json", "X-Mem-Control":"1"}, body:JSON.stringify(payload)
+  });
+}
+
+// Request guidance only for the use and target explicitly chosen in this dialog.
+function checkMemory(m) {
+  if (!m.reviewable || !m.revision || document.querySelector(".ctl-dialog")) return;
+  const levels = {
+    context:t("Pour information", "For context"), verify:t("À vérifier", "Check first"),
+    stop:t("Point bloquant", "Stop"), matched:t("Relevés concordants", "Matching observations")
+  };
+  const use = h("select", {name:"use", required:true},
+    h("option", {value:"", text:t("Choisir un usage", "Choose a use")}),
+    h("option", {value:"explain", text:t("Expliquer une décision", "Explain a decision")}),
+    h("option", {value:"test", text:t("Tester en environnement isolé", "Test in isolation")}),
+    h("option", {value:"modify", text:t("Modifier", "Modify")}),
+    h("option", {value:"publish", text:t("Publier", "Publish")}),
+    h("option", {value:"delete", text:t("Supprimer", "Delete")}));
+  const target = h("input", {type:"text", name:"target", maxlength:120, autocomplete:"off",
+    placeholder:t("Par exemple staging, sans secret", "E.g. staging, without secrets")});
+  const targetField = h("label", {hidden:true}, t("Cible exacte (obligatoire)", "Exact target (required)"), target);
+  const result = h("div", {role:"status", "aria-atomic":"true"});
+  const ask = h("button", {type:"submit", class:"ctl-apply"}, t("Demander un avis", "Get guidance"));
+  const close = h("button", {type:"button", class:"ghost", onclick:() => box.close()}, t("Fermer", "Close"));
+  const box = h("dialog", {class:"ctl-dialog review-dialog", "aria-labelledby":"check-heading",
+    "aria-describedby":"check-memory check-intro"},
+    h("h2", {id:"check-heading", text:t("Avant d’agir", "Before acting")}),
+    h("form", {onsubmit:check},
+      h("div", {class:"ctl-body"}, h("strong", {id:"check-memory", text:m.title}),
+        h("small", {id:"check-intro", text:t("Cet avis ne déclenche aucune action.", "This check does not perform any action.")}),
+        h("fieldset", {class:"review-fields"}, h("label", {}, t("Usage prévu", "Intended use"), use), targetField),
+        result),
+      h("div", {class:"ctl-footer"}, close, ask)));
+  let pending;
+  function reset() {
+    pending?.abort();
+    pending = null;
+    ask.disabled = false;
+    target.setCustomValidity("");
+    result.replaceChildren();
+  }
+  use.onchange = () => {
+    reset();
+    target.required = ["modify", "publish", "delete"].includes(use.value);
+    targetField.hidden = !target.required;
+    target.value = "";
+  };
+  target.oninput = reset;
+  async function check(event) {
+    event.preventDefault();
+    if (pending || !box.open) return;
+    if (target.required && !target.value.trim()) {
+      target.setCustomValidity(t("Précise la cible.", "Enter a target."));
+      target.reportValidity();
+      return;
+    }
+    const request = pending = new AbortController();
+    ask.disabled = true;
+    result.replaceChildren(h("p", {text:t("Vérification…", "Checking…")}));
+    const unavailable = t("Avis indisponible. Rouvre la fiche et réessaie.", "Guidance unavailable. Reopen the memory and try again.");
+    try {
+      const response = await postMemory("/api/check", {path:m.path, revision:m.revision,
+        use:use.value, target:target.value.trim()}, request.signal);
+      const data = await response.json();
+      if (pending !== request || !box.open) return;
+      if (!response.ok || data.error || !Object.hasOwn(levels, data.level) || !data.message) {
+        result.replaceChildren(h("p", {class:"ctl-warning", text:data.error || unavailable}));
+        return;
+      }
+      const warn = ["verify", "stop"].includes(data.level);
+      result.replaceChildren(h("div", {class:warn ? "check-result ctl-warning" : "check-result"},
+        h("strong", {text:levels[data.level]}),
+        data.current && data.current !== m.stem && h("p", {text:t("Fiche actuelle · ", "Current memory · ") + data.current}),
+        h("p", {text:data.message}), data.next && h("p", {text:data.next})));
+    } catch (e) {
+      if (pending === request && box.open) result.replaceChildren(h("p", {class:"ctl-warning", text:unavailable}));
+    } finally {
+      if (pending === request) { pending = null; ask.disabled = false; }
+    }
+  }
+  const leave = () => box.close();
+  window.addEventListener("hashchange", leave);
+  box.addEventListener("close", () => {
+    reset();
+    window.removeEventListener("hashchange", leave);
+    box.remove();
+  }, {once:true});
+  document.body.append(box);
+  box.showModal();
+  use.focus();
 }
 
 // Keep the exact revisions shown to the reviewer through the confirmation step.
@@ -252,6 +353,10 @@ function reviewMemory(m) {
   if (Object.hasOwn(memoryKinds, q.kind)) kind.value = q.kind;
   const source = h("input", {type:"text", autocomplete:"off", maxlength:300, value:q.source || "",
     placeholder:t("Référence sans secret", "Reference without secrets")});
+  const details = sourceDetails.map(([key, label, placeholder]) => ({
+    key, label, input:h("input", {type:"text", name:key, autocomplete:"off", maxlength:120, placeholder,
+      value:q[key] || "", "aria-describedby":"review-source-hint"})
+  }));
   const expires = h("input", {type:"date", value:q.expires || "", "aria-describedby":"review-dates"});
   const replacement = h("select", {}, option("", t("Choisir une mémoire", "Choose a memory")),
     choices.map(c => option(c.name, c.title + " (" + c.name + ".md)")));
@@ -263,7 +368,11 @@ function reviewMemory(m) {
     field(t("Action", "Action"), action), field(t("Nature", "Kind"), kind),
     replaceField, noChoice, field(sourceName, source),
     field(t("Échéance", "Expiry"), expires),
-    h("small", {id:"review-dates", text:t("Laisse la date vide pour supprimer l’échéance.", "Leave the date blank to clear expiry.")}));
+    h("small", {id:"review-dates", text:t("Laisse la date vide pour supprimer l’échéance.", "Leave the date blank to clear expiry.")}),
+    h("details", {open:details.some(d => d.input.value)},
+      h("summary", {text:t("Périmètre et origine (facultatif)", "Scope and origin (optional)")}),
+      h("small", {id:"review-source-hint", text:t("120 caractères par champ, sans secret.", "120 characters per field. Omit secrets.")}),
+      details.map(d => field(d.label, d.input))));
   const heading = h("h2", {id:"review-heading", text:t("Réviser la fiche", "Review memory")});
   const cancel = h("button", {type:"button", class:"ghost", onclick:() => box.close()}, t("Annuler", "Cancel"));
   const next = h("button", {type:"button", class:"ctl-apply"}, t("Aperçu", "Preview"));
@@ -296,15 +405,25 @@ function reviewMemory(m) {
     today.setHours(0,0,0,0);
     expires.setCustomValidity(source.required && expires.value && new Date(expires.value + "T00:00:00") <= today ?
       t("Choisis une date future ou efface l’échéance.", "Choose a future date or clear expiry.") : "");
-    if (![action, kind, source, expires, replacement].every(control => control.reportValidity())) return;
+    if (![action, kind, source, expires, replacement, ...details.map(d => d.input)].every(control => control.reportValidity())) return;
     payload = {path:m.path, revision:m.revision, state:action.value, kind:kind.value,
       source:source.value.trim(), expires:expires.value,
       replacement:target ? target.name : "", replacement_revision:target ? target.revision : ""};
-    const row = (name, value) => h("div", {}, h("dt", {text:name}), h("dd", {text:value}));
+    for (const {key, input} of details) {
+      if (input.value.trim() !== (q[key] || "")) payload[key] = input.value.trim();
+    }
+    // Preview the same inheritance rules as qualification.render without resending old evidence.
+    const sourceChanged = payload.source !== (q.source || "");
+    const after = {...q, ...payload};
+    if (sourceChanged) after.origin = payload.origin || "";
+    if (sourceChanged || Object.hasOwn(payload, "origin")) after.source_revision = payload.source_revision || "";
+    const row = (name, value) => h("div", {}, h("dt", {text:name}), h("dd", {}, value));
     preview.replaceChildren(h("dl", {},
       row(t("Nouvel état", "New status"), reviewStates[payload.state]),
       row(t("Nature", "Kind"), memoryKinds[payload.kind] || t("Non précisée", "Unspecified")),
       row(t("Source", "Source"), payload.source || t("Aucune", "None")),
+      details.filter(d => q[d.key] || after[d.key]).map(({key, label}) =>
+        row(label, after[key] || h("span", {class:"qualification-notice", text:t("Suppression prévue", "Will be cleared")}))),
       row(t("Échéance", "Expiry"), payload.expires || t("Aucune", "None")),
       target && row(t("Remplacement", "Replacement"), target.title + " (" + target.name + ".md)")),
       h("p", {text:t("Les agents verront cette modification à la prochaine lecture. Le fichier reste dans son dossier.",
@@ -330,10 +449,7 @@ function reviewMemory(m) {
     error.hidden = true;
     save.textContent = t("Enregistrement…", "Saving…");
     try {
-      const response = await fetch("/api/review", {
-        method:"POST", mode:"same-origin", cache:"no-store", redirect:"error",
-        headers:{"Content-Type":"application/json", "X-Mem-Control":"1"}, body:JSON.stringify(payload)
-      });
+      const response = await postMemory("/api/review", payload);
       const result = await response.json();
       if (!response.ok || !result.ok) throw new Error(result.error || t("Modification refusée.", "Change refused."));
     } catch (e) {
@@ -468,6 +584,7 @@ async function openMemory(path) {
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
       m.reviewable && m.revision && h("div", {class:"review-actions"},
         h("button", {type:"button", class:"ghost review-button", onclick:() => reviewMemory(m)}, t("Réviser la fiche", "Review memory")),
+        h("button", {type:"button", class:"ghost check-button", "aria-haspopup":"dialog", onclick:() => checkMemory(m)}, t("Avant d’agir", "Before acting")),
         h("a", {href:"#qualite"}, t("Voir les signalements", "View review queue"))),
       h("div", { class: "pathrow" }, h("code", { text: tilde(m.path) }), copyButton(m.path, t("Chemin", "Path"))),
       versionPanel(m), markdown(stripFrontmatter(m.text)));

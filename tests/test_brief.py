@@ -161,6 +161,7 @@ class Brief(Sandbox):
             self.assertIn("Existing guidance", content)
             for text in (content, (self.home / ".agents/skills/memoire-partagee/SKILL.md").read_text(encoding="utf8")):
                 self.assertEqual(text.count("mem resume --brief"), 1)
+                self.assertEqual(text.count("mem check "), 1)
                 self.assertIn("--kind hypothesis", text)
                 self.assertIn("--state verified --source", text)
                 self.assertNotIn("{RESUME}", text)

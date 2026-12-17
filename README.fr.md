@@ -37,11 +37,13 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.4.0
+## Nouveautés de la v2.5.0
 
-Depuis **Qualité** ou **Mémoires**, ouvre une fiche et choisis **Réviser la fiche** pour la vérifier, la contester, la retirer ou indiquer celle qui la remplace. Un fil lié avec `--decision-ref` suit cette correction à la prochaine lecture. La commande `mem resume --brief` donne un relais court avec accès à la source.
+Une règle vérifiée en préproduction s’applique-t-elle en production ? Dans **Mémoires**, ouvre une fiche et choisis **Avant d’agir**. Indique l’usage et la cible. Le hub signale les écarts et précise quoi vérifier. Dans le terminal, essaie `mem check seuil --use modify --target production`.
 
-**[Guide v2.4.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
+L’origine, sa révision et le périmètre sont facultatifs. La reprise courte reste limitée à 900 caractères. Le contrôle intervient à la demande, sans service supplémentaire. Il ne déclenche aucune action et ne vaut jamais autorisation.
+
+**[Guide v2.5.0 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 
@@ -137,6 +139,7 @@ mem handoff "<état, prochaine étape, points bloquants>"     laisser une note a
 mem thread              lister les fils nommés du projet
 mem resume --thread NOM afficher la fiche et la dernière conversation liée
 mem search --sessions MOTS    chercher aussi dans les conversations
+mem check NOM --use modify --target staging   vérifier une règle avant de modifier un service
 mem review NOM --state disputed     contester une fiche
 mem thread FIL --decision-ref NOM   suivre une décision
 mem audit               repérer les fiches à vérifier
@@ -225,7 +228,7 @@ Seuls les agents présents sur la machine sont touchés. Chaque fichier modifié
 | Hermes, OpenClaw | | | serveur MCP `memoire-partagee` en lecture seule |
 | Agents qui lisent des skills | | | skill dans `~/.agents/skills/memoire-partagee` |
 
-Les blocs sont encadrés par les marqueurs `memoire-partagee:begin` et `memoire-partagee:end` : le reste de chaque fichier n'est jamais touché. Le serveur MCP n'offre que des outils de lecture (`memoire_chercher`, `memoire_lire`, et `memoire_reprise` pour les agents qui reprennent un travail).
+Les blocs sont encadrés par les marqueurs `memoire-partagee:begin` et `memoire-partagee:end` : le reste de chaque fichier n'est jamais touché. Le serveur MCP n'offre que des outils de lecture (`memoire_chercher`, `memoire_lire`, `memoire_verifier`, et `memoire_reprise` pour les agents qui reprennent un travail).
 
 ## Désinstaller
 

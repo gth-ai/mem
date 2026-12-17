@@ -21,11 +21,11 @@ import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from memlib import threads, retrieval, history, quality, exchange, locking, qualification, corrections
+from memlib import threads, retrieval, history, quality, exchange, locking, qualification, corrections, checks
 from functools import lru_cache
 
-RELEASE = "2.4.0"
-VERSION = "6"  # version of the managed instructions
+RELEASE = "2.5.0"
+VERSION = "7"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
     for _s in (sys.stdin, sys.stdout, sys.stderr):
@@ -487,7 +487,7 @@ def review_note(m, changes, replacement="", target_revision=None):
     source = changes.get("source", "")
     if state not in qualification.STATES or bool(replacement) != (state == "superseded"):
         raise ValueError(L("Action invalide.", "Invalid review action."))
-    if len(source) > 300 or redact(source) != source:
+    if len(source) > 300 or any(redact(changes[k]) != changes[k] for k in ("source", *checks.PROVENANCE) if k in changes):
         raise ValueError(L("Référence trop longue ou sensible.", "Source too long or sensitive."))
     if state == "verified" and not source.strip():
         raise ValueError(L("Indiquer une source.", "Provide a source."))
@@ -517,10 +517,77 @@ def review_note(m, changes, replacement="", target_revision=None):
     refresh()
 
 
+def provenance_args(p):
+    p.add_argument("--scope", help=L("cible exacte", "exact target"))
+    p.add_argument("--origin", help=L("référence d’origine stable", "stable origin reference"))
+    rev = p.add_mutually_exclusive_group()
+    rev.add_argument("--source-revision", help=L("version de la source", "source revision"))
+    rev.add_argument("--evidence-file", help=L("calculer le SHA-256 d’un fichier local", "hash a local file with SHA-256"))
+
+
+def provenance_fields(args):
+    fields = {k: getattr(args, k) for k in checks.PROVENANCE if getattr(args, k) is not None}
+    if args.evidence_file is not None:
+        if args.state != "verified" or not (args.source or "").strip():
+            raise ValueError(L("Un fichier demande --state verified et --source.",
+                               "A file requires --state verified and --source."))
+        fields["source_revision"] = checks.file_revision(os.path.join(args.cwd or os.getcwd(), args.evidence_file), L)
+    return fields
+
+
+def check_note(folder, name, use, target="", observed_target="", observed_revision="", expect="",
+               observed_origin="", *, cache=None):
+    checks.validate(name, use, target, observed_target, observed_revision, observed_origin, expect, L, redact)
+    if cache is None:
+        catalog.cache_clear()
+        cache = {}
+    c = catalog(folder)
+    m = c.unique(name)
+    if not m or not c.identifiable(m):
+        return dict(name=name, current="", level="stop", reason="identity",
+                    message=L("Fiche absente ou ambiguë.", "Missing or ambiguous note."),
+                    next=L("Vérifier le nom et le projet.", "Check the name and project."))
+    row = checks.assess(c, m, use, target, observed_target, observed_revision, observed_origin, expect, cache)
+    return {k: redact(v) for k, v in row.items()}
+
+
+def cmd_check(args):
+    folder = memdir_for(HOME if args.glob else project_root(real(args.cwd or os.getcwd())))
+    if args.glob and args.cwd is not None:
+        raise ValueError(L("Choisir --global ou --cwd.", "Choose either --global or --cwd."))
+    values = (args.observed_target, args.observed_origin, args.observed_revision, args.expect, args.evidence_file)
+    if any(value == "" for value in values):
+        raise ValueError(L("Relevé ou empreinte vide.", "Empty observation or fingerprint."))
+    if len(args.names) > 1 and any(value is not None for value in values):
+        raise ValueError(L("Comparer les relevés une fiche à la fois.", "Compare observations one note at a time."))
+    revision = args.observed_revision or ""
+    if args.evidence_file is not None:
+        revision = checks.file_revision(os.path.join(args.cwd or os.getcwd(), args.evidence_file), L)
+    catalog.cache_clear()
+    cache = {}
+    rows = [check_note(folder, name, args.use, args.target, args.observed_target or "", revision, args.expect or "",
+                       args.observed_origin or "", cache=cache) for name in args.names]
+    origins = {}
+    for row in rows:
+        if row.get("origin"):
+            origins.setdefault(row["origin"], {})[row["name"]] = None
+    shared = [list(group) for group in origins.values() if len(group) > 1]
+    if args.json:
+        print(json.dumps(rows[0] if len(rows) == 1 else dict(items=rows, shared_origins=shared), ensure_ascii=False))
+    else:
+        for row in rows:
+            print(row["name"] + " · " + row["message"], row["next"], end="")
+            print(" → " + row["current"] if row["current"] and row["current"] != row["name"] else "")
+        for group in shared:
+            print(L("Même origine · ", "Same origin · ") + ", ".join(group))
+    return 2 if any(row["level"] in ("verify", "stop") for row in rows) else 0
+
+
 def cmd_review(args):
     folder = memdir_for(HOME if args.glob else project_root(real(args.cwd or os.getcwd())))
     m = managed_note(folder, args.name)
     changes = {k: getattr(args, k) for k in ("kind", "expires", "source") if getattr(args, k) is not None}
+    changes.update(provenance_fields(args))
     changes["state"] = args.state or "superseded"
     review_note(m, changes, args.replace_with or "")
     print(memory_line(parse_memory(m["path"])))
@@ -1816,7 +1883,8 @@ def cmd_add(args):
         val = getattr(args, key)
         if val is not None:
             fields[key] = val
-    if args.source and (redact(args.source) != args.source or len(args.source) > 300):
+    fields.update(provenance_fields(args))
+    if len(args.source or "") > 300 or any(redact(fields[k]) != fields[k] for k in ("source", *checks.PROVENANCE) if k in fields):
         raise ValueError(L("Référence trop longue ou sensible.", "Source too long or sensitive."))
     if args.state == "verified" and not (args.source or "").strip():
         raise ValueError(L("Indiquer la preuve avec --source.", "Provide evidence using --source."))
@@ -1828,7 +1896,7 @@ def cmd_add(args):
                  expected=history.digest(original) if exists else None)
     refresh()
     print(("%s" + COLON + "%s") % (L("Mémoire mise à jour", "Memory updated") if exists else L("Mémoire enregistrée", "Memory saved"), path))
-    print(L("Portée : %s. Visible de tous les agents (index : %s).", "Scope: %s. Visible to every agent (index: %s).") % (L("globale", "global") if real(root) == real(HOME) else root, INDEX_FILE))
+    print(L("Emplacement : %s. Visible de tous les agents (index : %s).", "Location: %s. Visible to every agent (index: %s).") % (L("globale", "global") if real(root) == real(HOME) else root, INDEX_FILE))
     return 0
 
 
@@ -2363,24 +2431,24 @@ def cmd_hook(args):
 
 def resume_rule():
     return L(
-        "Pour reprendre un travail, réutiliser le contexte déjà fourni s’il correspond et suffit. Sinon, "
-        "lancer `mem resume --brief` pour le dernier sujet, éventuellement avec des mots-clés, "
-        "`--id <id>` ou `--thread <nom>`. Si une contrainte manque ou si « Détail requis » apparaît, "
-        "consulter uniquement la source indiquée avant d’agir. Remplacer `--brief` par `--full` si nécessaire. "
-        "Ne jamais charger tous les fils ni redemander le contexte.\n"
-        "- Une hypothèse reste à vérifier, même répétée. Pour `mem add`, indiquer `--kind hypothesis`, "
-        "`--kind observation` ou `--kind decision`. Réserver `--state verified --source \"...\"` "
-        "aux observations et décisions réellement vérifiées, sans secret. Suivre une décision existante avec "
-        "`mem thread <fil> --decision-ref <fiche>`. Signaler les corrections avec `mem review`.",
-        "To resume work, reuse the supplied context if relevant and sufficient. Otherwise run "
-        "`mem resume --brief` for the latest topic, optionally with keywords, `--id <id>` or "
-        "`--thread <name>`. If a constraint is missing or “Details required” appears, check only the "
-        "indicated source before acting. Replace `--brief` with `--full` if needed. Preserve caveats. Never load every "
-        "thread or ask for the context again.\n"
-        "- A repeated hypothesis still needs checking. With `mem add` use `--kind hypothesis`, "
-        "`--kind observation` or `--kind decision`. Reserve `--state verified --source \"...\"` "
-        "for observations and decisions actually checked. Never include secrets. Track a decision with "
-        "`mem thread <thread> --decision-ref <note>`. Record corrections with `mem review`.")
+        "Si le contexte manque, lancer `mem resume --brief` avec éventuellement des mots-clés, "
+        "`--id <id>` ou `--thread <nom>`. Si une contrainte manque ou « Détail requis » apparaît, "
+        "consulter la source indiquée avant d’agir. Garder les réserves. Au besoin, utiliser `--full`. "
+        "Ne charger qu’un fil, sans redemander le contexte.\n"
+        "- Avec `mem add`, préciser `--kind hypothesis`, `--kind observation` ou `--kind decision`. Une hypothèse "
+        "répétée reste à vérifier. Réserver `--state verified --source \"...\"` aux faits contrôlés, sans secret. "
+        "Suivre avec `mem thread <fil> --decision-ref <fiche>`, corriger avec `mem review`.\n"
+        "- Avant d’appliquer une fiche, `mem check NOM --use USAGE --target CIBLE` (modify, publish, delete). "
+        "Vérifier la source, la cible réelle et les droits. L’avis ne donne aucun droit.",
+        "If context is missing, run `mem resume --brief` with optional keywords, "
+        "`--id <id>` or `--thread <name>`. If a constraint is missing or “Details required” appears, "
+        "check the source before acting. Keep caveats. Use `--full` if needed. "
+        "Load one thread. Never ask for context again.\n"
+        "- With `mem add`, use `--kind hypothesis`, `--kind observation` or `--kind decision`. Repeated hypotheses "
+        "still need checking. Reserve `--state verified --source \"...\"` for checked facts, without secrets. "
+        "Track with `mem thread <thread> --decision-ref <note>`, correct with `mem review`.\n"
+        "- Before acting on a note, use `mem check NAME --use USE --target TARGET` (modify, publish, delete). "
+        "Check the source, actual target and rights. Advice grants no permission.")
 
 
 def block_text():
@@ -2426,13 +2494,13 @@ def compact_block_text():
     if LANG == "fr":
         head = "(bloc géré par `mem install`, ne pas modifier à la main)"
         body = ("## Mémoire partagée entre agents\nSi le contexte manque, lancer `%s` au démarrage et "
-                "`mem resume --brief` pour reprendre un seul sujet. En cas de doute ou de détail requis, "
-                "lire la source indiquée. Une hypothèse reste à vérifier. Chercher avec `mem search`, mémoriser avec `mem add`. Guide `%s`.")
+                "`mem resume --brief` pour un seul sujet. Au moindre doute, "
+                "lire la source indiquée. Avant d’agir sur une fiche, utiliser `mem check`. Chercher avec `mem search`, mémoriser avec `mem add`. Guide `%s`.")
     else:
         head = "(block managed by `mem install`, do not edit by hand)"
         body = ("## Memory shared across agents\nIf context is missing, run `%s` at startup and "
-                "`mem resume --brief` to resume one topic. In case of doubt or if details are required, "
-                "read the indicated source. A hypothesis still needs checking. Search with `mem search`, remember with `mem add`. Guide `%s`.")
+                "`mem resume --brief` to resume one topic. If unsure or missing detail, "
+                "read the indicated source. Before acting on a note use `mem check`. Search with `mem search`, remember with `mem add`. Guide `%s`.")
     return "%s v%s %s -->\n%s\n%s\n" % (BLOCK_BEGIN, VERSION, head, body % (MEM_TEXT, guide_path()), BLOCK_END)
 
 
@@ -3227,6 +3295,21 @@ def mcp_tools():
          "inputSchema": {"type": "object", "properties": {
              "mots": {"type": "string", "description": L("Mots à chercher, dans une seule chaîne séparés par des espaces", "Words to search, in one string separated by spaces")},
              "max": {"type": "integer", "description": L("Nombre de résultats (10 par défaut)", "Number of results (10 by default)")}}, "required": ["mots"]}},
+        {"name": "memoire_verifier",
+         "description": L("Avis ponctuel avant usage. Fiche du projet courant ou globale. "
+                          "Comparer uniquement des relevés directs. Ne donne aucune autorisation.",
+                          "Check a current-project or global note before use. Only supply direct observations. "
+                          "Grants no permission."),
+         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+             "nom": {"type": "string", "description": L("Nom exact sans .md", "Exact name without .md")},
+             "usage": {"type": "string", "enum": list(checks.USES)},
+             "cible": {"type": "string", "description": L("Cible prévue", "Intended target")},
+             "global": {"type": "boolean"},
+             "origine_observee": {"type": "string", "description": L("Origine constatée", "Observed origin")},
+             "revision_observee": {"type": "string", "description": L("Révision constatée", "Observed revision")},
+             "cible_observee": {"type": "string", "description": L("Cible constatée", "Observed target")},
+             "empreinte": {"type": "string", "description": L("Empreinte précédente", "Previous fingerprint")}},
+             "required": ["nom", "usage"]}},
         {"name": "memoire_lire",
          "description": L("Lit une mémoire en entier, par son nom (donné par memoire_chercher).", "Reads a whole memory, by its name (given by memoire_chercher)."),
          "inputSchema": {"type": "object", "properties": {
@@ -3270,6 +3353,16 @@ def mcp_call(name, a, reprise_cwd=None):
         if name == "memoire_chercher":
             cmd_search(ns(terms=[str(a.get("mots", ""))], here=False, n=min(int(a.get("max") or 10), 30),
                           context=3, cwd=HOME))
+        elif name == "memoire_verifier":
+            allowed = {"nom", "usage", "global", "cible", "origine_observee", "revision_observee",
+                       "cible_observee", "empreinte"}
+            if not isinstance(a, dict) or set(a) - allowed or not isinstance(a.get("global", False), bool):
+                raise ValueError(L("Contrôle invalide.", "Invalid check."))
+            root = HOME if a.get("global") else project_root(reprise_cwd or os.getcwd())
+            row = check_note(memdir_for(root), a.get("nom"), a.get("usage"), a.get("cible", ""),
+                             a.get("cible_observee", ""), a.get("revision_observee", ""),
+                             a.get("empreinte", ""), a.get("origine_observee", ""))
+            print(json.dumps(row, ensure_ascii=False))
         elif name == "memoire_lire":
             stores = refresh()
             allowed = {real(f) for st in stores for f in st["files"]}
@@ -3468,22 +3561,37 @@ def ui_memory(path):
     return meta
 
 
+def ui_checked_note(body):
+    catalog.cache_clear()
+    path = body["path"]
+    # Match one canonical project store without walking other projects or refreshing indexes.
+    folder, filename = os.path.split(path)
+    project = os.path.basename(os.path.dirname(folder))
+    if (not project or project.startswith(".") or not filename.endswith(".md") or os.path.splitdrive(project)[0]
+            or path != os.path.join(CLAUDE_PROJECTS, project, "memory", filename)):
+        raise ValueError(L("Fiche indisponible.", "Memory unavailable."))
+    m = managed_note(folder, filename[:-3])
+    if m["path"] != path or history.digest(m["text"]) != body["revision"]:
+        raise ValueError(L("Cette fiche a changé. Actualise-la avant de réessayer.",
+                           "This memory changed. Refresh it before trying again."))
+    return m
+
+
+def ui_check(body):
+    if set(body) != {"path", "revision", "use", "target"} or not all(isinstance(v, str) for v in body.values()):
+        raise ValueError(L("Contrôle invalide.", "Invalid check."))
+    m = ui_checked_note(body)
+    return check_note(os.path.dirname(m["path"]), m["stem"], body["use"], body["target"], cache={})
+
+
 def ui_review(body):
     fields = {"path", "revision", "state", "source", "kind", "expires", "replacement", "replacement_revision"}
-    if (set(body) != fields or not all(isinstance(v, str) for v in body.values())
+    if (set(body).difference(checks.PROVENANCE) != fields or not all(isinstance(v, str) for v in body.values())
             or bool(body["replacement_revision"]) != bool(body["replacement"])):
         raise ValueError(L("Révision invalide.", "Invalid review."))
     with locking.writer(HUB):
-        catalog.cache_clear()
-        path = body["path"]
-        # The client must name an exact, currently indexed project file. No aliases or partial matches.
-        if not any(path in st["files"] and st["kind"] == "projet" for st in all_stores()):
-            raise ValueError(L("Fiche indisponible.", "Memory unavailable."))
-        m = managed_note(os.path.dirname(path), os.path.basename(path)[:-3])
-        if m["path"] != path or history.digest(m["text"]) != body["revision"]:
-            raise ValueError(L("Cette fiche a changé. Actualise-la avant de réessayer.",
-                               "This memory changed. Refresh it before trying again."))
-        changes = {k: body[k] for k in ("state", "source", "kind", "expires")}
+        m = ui_checked_note(body)
+        changes = {k: body[k] for k in ("state", "source", "kind", "expires", *checks.PROVENANCE) if k in body}
         review_note(m, changes, body["replacement"], body["replacement_revision"])
         _ui_cache.update(stores=(0, None), titles={})
     return {"ok": True}
@@ -3747,12 +3855,12 @@ def ui_serve(port):
             self.wfile.write(data)
 
         def do_POST(self):
-            if self.path not in ("/api/control/preview", "/api/control/confirm", "/api/review"):
+            if self.path not in ("/api/control/preview", "/api/control/confirm", "/api/review", "/api/check"):
                 return self.send(404, "{}")
             if not controls.valid_request(self.headers, self.server.server_port):
                 return self.send(403, "{}")
             size = self.headers.get("Content-Length", "")
-            limit = 8192 if self.path == "/api/review" else 2048
+            limit = 8192 if self.path in ("/api/review", "/api/check") else 2048
             if not size.isascii() or not size.isdigit() or len(size) > 4 or not 0 < int(size) <= limit:
                 return self.send(413, "{}")
             try:
@@ -3766,6 +3874,8 @@ def ui_serve(port):
                 with lock:
                     if self.path == "/api/review":
                         result = ui_review(body)
+                    elif self.path == "/api/check":
+                        result = ui_check(body)
                     else:
                         fn = actions.preview if self.path.endswith("/preview") else actions.confirm
                         result = fn(body)
@@ -3985,6 +4095,7 @@ Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien r
 
   mem                     contexte du dossier courant (mémoires + dernier travail de n'importe quel agent)
   mem sync <dossier>      partage facultatif par dossier, voir mem sync --help\n  mem audit               signaler les mémoires à vérifier
+  mem check NOM --use USAGE [--target CIBLE]   vérifier avant d’agir
   mem review <nom>        vérifier, contester, retirer ou remplacer une fiche
   mem history <nom>       versions, --diff ID compare
   mem restore <nom> ID    aperçu de la restauration, --yes pour appliquer
@@ -4005,6 +4116,7 @@ Antigravity, Gemini CLI, Grok...), so work moves from one agent to another witho
 
   mem                     context of the current folder (memories + latest work by any agent)
   mem sync <folder>       optional folder sync, see mem sync --help\n  mem audit               list memory review suggestions
+  mem check NAME --use USE [--target TARGET]   check before acting
   mem review <name>       verify, dispute, retire or replace a note
   mem history <name>      versions, --diff ID to compare
   mem restore <name> ID   preview a restore, --yes to apply
@@ -4022,7 +4134,7 @@ Memories stay where each agent writes them; the hub (~/.agents/memory) only link
 Python 3.9+, standard library only. Language: MEM_LANG=fr|en or `mem install --lang`."""
 
 
-COMMANDS = ("review", "sync", "audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
+COMMANDS = ("check", "review", "sync", "audit", "history", "restore", "thread", "context", "resume", "search", "show", "add", "handoff", "sessions", "list", "path",
             "index", "install", "uninstall", "doctor", "hook", "mcp", "ui", "monitor", "help")
 
 
@@ -4072,6 +4184,19 @@ def main(argv):
     p = common(sub.add_parser("show", help=L("lire une mémoire", "read a memory")))
     p.add_argument("name")
 
+    p = common(sub.add_parser("check", help=L("vérifier une fiche avant usage", "check a note before use")))
+    p.add_argument("names", nargs="+", metavar="NAME", help=L("nom exact dans ce projet", "exact name in this project"))
+    p.add_argument("--global", dest="glob", action="store_true")
+    p.add_argument("--use", choices=checks.USES, required=True)
+    p.add_argument("--target", default="", help=L("cible prévue", "intended target"))
+    p.add_argument("--observed-target", help=L("cible constatée", "observed target"))
+    p.add_argument("--observed-origin", help=L("origine contrôlée", "observed origin"))
+    rev = p.add_mutually_exclusive_group()
+    rev.add_argument("--observed-revision", help=L("version constatée", "observed revision"))
+    rev.add_argument("--evidence-file", help=L("fichier local à comparer", "local file to compare"))
+    p.add_argument("--expect", help=L("empreinte du contrôle précédent", "previous check fingerprint"))
+    p.add_argument("--json", action="store_true")
+
     p = common(sub.add_parser("add", help=L("enregistrer une mémoire", "save a memory")))
     p.add_argument("title")
     p.add_argument("--desc", help=L("résumé en une ligne (obligatoire)", "one-line summary (required)"))
@@ -4080,6 +4205,7 @@ def main(argv):
     p.add_argument("--kind", choices=qualification.KINDS, help=L("nature de la fiche", "kind of claim"))
     p.add_argument("--state", choices=["unverified", "verified", "disputed", "retired"],
                    help=L("état de vérification", "review state"))
+    provenance_args(p)
     p.add_argument("--source", help=L("preuve ou référence sans secret", "evidence or reference, no secrets"))
     p.add_argument("--expires", metavar="YYYY-MM-DD", help=L("date limite exclue", "first day past validity"))
     p.add_argument("--name", help=L("nom de fichier (sans .md)", "file name (without .md)"))
@@ -4094,6 +4220,7 @@ def main(argv):
     action.add_argument("--state", choices=["verified", "disputed", "retired", "unverified"])
     action.add_argument("--replace-with", metavar="NAME", help=L("fiche active du même dossier", "active note in the same folder"))
     p.add_argument("--kind", choices=qualification.KINDS)
+    provenance_args(p)
     p.add_argument("--source", help=L("preuve ou motif, sans secret", "evidence or reason, no secrets"))
     p.add_argument("--expires", metavar="YYYY-MM-DD", help=L("vide pour effacer", "empty to clear"))
 
@@ -4188,7 +4315,7 @@ def main(argv):
 
     args = ap.parse_args(argv)
     fn = {
-        "review": cmd_review, "sync": cmd_sync, "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
+        "check": cmd_check, "review": cmd_review, "sync": cmd_sync, "audit": cmd_audit, "history": cmd_history, "restore": cmd_history,
         "thread": cmd_thread, "context": cmd_context, "resume": cmd_resume, "search": cmd_search, "show": cmd_show,
         "add": cmd_add, "handoff": cmd_handoff, "sessions": cmd_sessions, "list": cmd_list,
         "path": cmd_path, "index": cmd_index, "install": cmd_install, "uninstall": cmd_uninstall, "doctor": cmd_doctor,

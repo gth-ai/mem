@@ -6,6 +6,9 @@ import time
 from .retrieval import normalize, tokens
 
 
+IGNORED_KEYS = frozenset(("date", "type", "author", "auteur", "description", "note", "name", "exemple", "example"))
+
+
 def assertions(body):
     body = re.sub(r"(?ms)^\x60\x60\x60.*?^\x60\x60\x60[ \t]*$", "", body)
     for line in normalize(body).splitlines():
@@ -69,7 +72,7 @@ def audit(stores, parse, days=180, scope=None):
                             break
                     nearby.append((path, words))
             for key, value in assertions(body):
-                if key in ("date", "type", "author", "auteur", "description", "note", "name", "exemple", "example"):
+                if key in IGNORED_KEYS:
                     continue
                 conflict = next((p for v, p in facts[key].items() if v != value and p != path), None)
                 if conflict:

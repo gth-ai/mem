@@ -37,11 +37,13 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
-## New in v2.4.0
+## New in v2.5.0
 
-Open a memory in **Review** or **Memories** and choose **Review memory** to verify it, dispute it, retire it or point to a replacement. A thread linked with `--decision-ref` follows that correction the next time an agent reads it. Use `mem resume --brief` for a short handover with a link to the source.
+Does a rule checked on staging also apply to production? In **Memories**, open a note and choose **Before acting**. Select a use and target to see what differs and what to check next. In a terminal, try `mem check rate --use modify --target production`.
 
-**[v2.4.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
+Origin, revision and scope are optional. Short handovers still fit in 900 characters. Checks run on demand without an extra service. They never perform or authorize an action.
+
+**[v2.5.0 guide and upgrade instructions](docs/v2.md)** · [Worked example](docs/v2.md#check-a-decision-before-use) · [Changelog](CHANGELOG.md)
 
 ## Follow a task across agents
 
@@ -137,6 +139,7 @@ mem handoff "<state, next step, blockers>"                  leave a note before 
 mem thread              list named project threads
 mem resume --thread NAME      show a checkpoint and its latest linked session
 mem search --sessions WORDS   also search recent conversations
+mem check NAME --use modify --target staging   check a rule before changing a service
 mem review NAME --state disputed   dispute a note
 mem thread THREAD --decision-ref NAME   follow a decision
 mem audit               list memories to review
@@ -225,7 +228,7 @@ Only agents that are present on the machine are touched. Every file it edits get
 | Hermes, OpenClaw | | | read-only MCP server `memoire-partagee` |
 | Agents that read skills | | | skill in `~/.agents/skills/memoire-partagee` |
 
-Blocks sit between `memoire-partagee:begin` and `memoire-partagee:end` markers, so the rest of each file is never touched. The MCP server only offers reading tools (`memoire_chercher`, `memoire_lire`, and `memoire_reprise` for agents that resume work).
+Blocks sit between `memoire-partagee:begin` and `memoire-partagee:end` markers, so the rest of each file is never touched. The MCP server only offers reading tools (`memoire_chercher`, `memoire_lire`, `memoire_verifier`, and `memoire_reprise` for agents that resume work).
 
 ## Uninstall
 

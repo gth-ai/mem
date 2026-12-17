@@ -183,13 +183,14 @@ def main():
             # confirmation nor a cross-origin request can replace current content.
             from urllib.error import HTTPError
             base = "http://127.0.0.1:" + PORT
-            def review(data, origin=base):
-                request = urllib.request.Request(base + "/api/review", json.dumps(data).encode(),
+            def review(data, origin=base, endpoint="review"):
+                request = urllib.request.Request(base + "/api/" + endpoint, json.dumps(data).encode(),
                                                  {"Origin": origin, "Content-Type": "application/json",
                                                   "X-Mem-Control": "1"})
                 try:
                     with urllib.request.urlopen(request, timeout=5) as res:
-                        return res.status if json.load(res).get("ok") else 0
+                        reply = json.load(res)
+                        return reply if endpoint == "check" else (res.status if reply.get("ok") else 0)
                 except HTTPError as exc:
                     exc.close()
                     return exc.code
@@ -219,6 +220,23 @@ def main():
             check("review updates the source and history", current["qualification"]["state"] == "verified"
                   and current["qualification"]["source"] == "Check 12"
                   and current["revision"] != detail["revision"] and len(current["versions"]) > len(detail["versions"]))
+            check("hub rejects stale, foreign and unexpected check inputs",
+                  review(dict(path=detail["path"], revision=detail["revision"], use="test", target=""),
+                         endpoint="check") == 409
+                  and review({}, "https://example.org", "check") == 403
+                  and review(dict(request, evidence_file=MEM), endpoint="check") == 409)
+            qualified = dict(request, revision=current["revision"], scope="staging", origin="ADR-18", source_revision="v1")
+            check("review accepts provenance and rejects sensitive metadata",
+                  review(dict(qualified, origin="sk-" + "z"*40)) == 409 and review(qualified) == 200)
+            current = api("memory", path=detail["path"])
+            query = dict(path=detail["path"], revision=current["revision"], use="modify", target="staging")
+            check("before acting checks scope and freshness without mutating the note",
+                  review(query, endpoint="check")["level"] == "verify"
+                  and review(dict(query, use="explain", target=""), endpoint="check")["level"] == "context"
+                  and review(dict(query, target="production"), endpoint="check")["level"] == "stop"
+                  and review(dict(query, path=MEM), endpoint="check") == 409
+                  and review(dict(query, observed_revision="v1"), endpoint="check") == 409
+                  and api("memory", path=detail["path"])["revision"] == current["revision"])
             choice = current["choices"][0]
             replace = dict(request, revision=current["revision"], state="superseded", replacement=choice["name"],
                            replacement_revision=choice["revision"])

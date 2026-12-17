@@ -10,9 +10,14 @@ import re
 
 KINDS = ("observation", "hypothesis", "decision")
 STATES = ("unverified", "verified", "disputed", "retired", "superseded")
-_PUBLIC = ("kind", "state", "source", "verified_on", "expires", "replacement", "memory_id", "replacement_id", "replacement_hash")
+PROVENANCE = ("scope", "origin", "source_revision")
+_PUBLIC = ("kind", "state", "source", "verified_on", "expires", "replacement", "memory_id",
+           "replacement_id", "replacement_hash") + PROVENANCE
 _ROOT = ("name", "title", "description")
 _FIELDS = _ROOT + ("type", "author", "auteur", "date") + _PUBLIC + ("verified_hash",)
+# Unprefixed scope, origin and source_revision may already belong to other tools.
+_DISK_NAMES = {key: "mem_" + key if key in PROVENANCE else key for key in _FIELDS}
+_FROM_DISK = {name: key for key, name in _DISK_NAMES.items()}
 _SIGNED = _ROOT + ("type", "kind", "source", "verified_on", "expires")
 _START = re.compile(r"^\ufeff?---[ \t]*\r?\n")
 _END = re.compile(r"^---[ \t]*\r?(?:\n|$)", re.M)
@@ -68,8 +73,12 @@ def _scan(text):
             if raw and not raw.startswith("#"):
                 meta["_ambiguous"] = True
             child = 0
-        elif key not in _FIELDS:
+        elif key not in _FROM_DISK:
             continue
+        else:
+            key = _FROM_DISK[key]
+            if key in PROVENANCE and raw.startswith(("|", ">", "[", "{", "&", "*", "!")):
+                meta["_ambiguous"] = True
         if key in slots:
             meta["_ambiguous"] = True
         slots[key] = index
@@ -93,6 +102,10 @@ def _fingerprint(meta, body):
     # Include the human-readable summary (what agents actually read at startup).
     values = [meta.get(key, "") for key in _SIGNED]
     values.append(body.replace("\r\n", "\n").lstrip("\n"))
+    # Keep the exact 2.4 payload when absent. Never retry a mismatched digest
+    # without these fields, since that would allow adding unsigned evidence.
+    if any(meta.get(key) for key in PROVENANCE):
+        values.extend(meta.get(key, "") for key in PROVENANCE)
     return hashlib.sha256(json.dumps(values, ensure_ascii=True).encode("ascii")).hexdigest()
 
 
@@ -102,6 +115,14 @@ def _validate(meta, L):
     state = meta.get("state") or "unverified"
     if state not in STATES or (meta.get("kind") and meta["kind"] not in KINDS):
         raise ValueError(L("Nature ou état inconnu.", "Unknown kind or state."))
+    for key in PROVENANCE:
+        value = meta.get(key, "")
+        if len(value) > 120 or value.strip() != value or not value.isprintable():
+            raise ValueError(L("120 caractères imprimables au maximum, sans espaces aux extrémités pour ",
+                               "Max 120 printable characters with no surrounding spaces for ") + key)
+    revision = meta.get("source_revision", "")
+    if revision.lower().startswith("sha256:") and not re.fullmatch("sha256:[a-f0-9]{64}", revision, re.I):
+        raise ValueError(L("Empreinte SHA-256 invalide.", "Invalid SHA-256 digest."))
     for key in ("verified_on", "expires"):
         if meta.get(key):
             try:
@@ -148,13 +169,17 @@ def inspect(text, parsed=None):
 
 
 def _format(key, value):
-    if key not in ("description", "source", "title") and re.fullmatch(r"[\w][\w.-]*", value):
-        return key + ": " + value
-    return key + ": " + json.dumps(value, ensure_ascii=False)
+    if key not in ("description", "source", "title") + PROVENANCE and re.fullmatch(r"[\w][\w.-]*", value):
+        return _DISK_NAMES[key] + ": " + value
+    return _DISK_NAMES[key] + ": " + json.dumps(value, ensure_ascii=False)
 
 
 def render(original, fields, body=None, L=_english):
-    """Patch managed fields. Omitted keys survive, empty strings remove a field."""
+    """Patch managed fields. Empty strings remove a field.
+
+    Changing the source drops inherited origin and revision. Changing the
+    origin drops the inherited revision. Explicit values take precedence.
+    """
     meta, tail, lines, slots = _scan(original)
     changes = dict(fields)
     if any(k not in _FIELDS or k == "verified_hash" or not isinstance(v, str) or _UNSAFE.search(v)
@@ -163,6 +188,11 @@ def render(original, fields, body=None, L=_english):
     for key, other in (("auteur", "author"), ("author", "auteur")):
         if key in changes and other in meta and key not in meta:
             changes[other] = changes.pop(key)
+    source_changed = "source" in changes and changes["source"] != meta.get("source", "")
+    if source_changed:
+        changes.setdefault("origin", "")
+    if source_changed or ("origin" in changes and changes["origin"] != meta.get("origin", "")):
+        changes.setdefault("source_revision", "")
     if body is not None:
         tail = "\n" + body.rstrip("\n") + "\n"
     if changes.get("state") == "verified":

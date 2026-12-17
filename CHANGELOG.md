@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0
+
+- Check a memory before explaining, testing, changing, publishing or deleting with `mem check`, **Before acting** in the hub or the read-only MCP tool `memoire_verifier`.
+- Optionally record a primary source identifier, a revision and an exact scope. Compare direct observations or a local file digest from the CLI. Recheck a previous fingerprint with `--expect`.
+- Flag changed evidence, duplicate identities, replacements, missing links, potential conflicts and repeated origins. A match grants no permission. No check runs automatically at handover.
+- Keep existing Markdown and short handovers. Run `mem install` to refresh agent guidance, then `mem doctor` to check the installation.
+
 ## 2.4.0
 
 - Review project memories from the local hub or with `mem review`. Verify, dispute, retire and replace notes with revision history and stale-write checks.

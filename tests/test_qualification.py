@@ -11,6 +11,7 @@ from memlib import qualification as q
 TODAY = date.today().isoformat()
 SOURCE = 'Trace #2: "déjà vu"'
 VERIFIED = dict(kind="observation", state="verified", source=SOURCE)
+EVIDENCE = dict(scope="production #2", origin="docs:limites", source_revision="sha256:" + "a1" * 32)
 
 
 class Markdown(unittest.TestCase):
@@ -91,6 +92,102 @@ metadata:
 
 
 class Verification(unittest.TestCase):
+    def test_v24_hash_and_third_party_keys_remain_intact(self):
+        # Fixed digest produced by 2.4, including the exact body and newlines.
+        note = """---
+name: old
+description: "Déjà vu"
+metadata:
+  type: project
+  kind: observation
+  state: verified
+  source: "Doc #1"
+  verified_on: 2024-02-07
+  expires: 2099-01-01
+  verified_hash: baade5a3e7ee62de2fd9c10651b2758cb49ddd46e85fa3c59b0b2a73719312b4
+---
+
+Body
+"""
+        self.assertEqual(q.inspect(note)["state"], "verified")
+        self.assertEqual(q.render(note, dict(state="verified", verified_on="2024-02-07")), note)
+        custom = "scope: local\norigin: git\nmetadata:\n  scope: [a, b]\n  origin:\n    kind: other\n  source_revision: abc"
+        note = note.replace("metadata:", custom)
+        self.assertEqual(q.inspect(note)["state"], "verified")
+        for key in EVIDENCE:
+            self.assertEqual(q.inspect(note)[key], "")
+        updated = q.render(note, EVIDENCE)
+        self.assertEqual(q.inspect(updated)["state"], "changed")
+        for line in custom.splitlines():
+            self.assertIn(line + "\n", updated)
+        self.assertEqual(q.render(updated, dict.fromkeys(EVIDENCE, "")), note)
+
+    def test_optional_evidence_is_signed_even_when_only_one_field_is_set(self):
+        for key, value in EVIDENCE.items():
+            with self.subTest(key=key):
+                note = q.render("", {**VERIFIED, key: value}, "Body")
+                self.assertIn('  mem_' + key + ': "' + value + '"\n', note)
+                self.assertEqual(q.inspect(note)["state"], "verified")
+                self.assertEqual(q.inspect(note)[key], value)
+                self.assertEqual(q.render(note, {key: value}), note)
+                edited = note.replace(value, "different")
+                removed = note.replace('  mem_' + key + ': "' + value + '"\n', "")
+                for text in (edited, removed, q.render(note, {key: ""})):
+                    self.assertEqual(q.inspect(text)["state"], "changed")
+                self.assertEqual(q.inspect(q.render(removed, dict(state="verified")))["state"], "verified")
+
+    def test_evidence_validation(self):
+        for key in EVIDENCE:
+            value = "é" * 120
+            self.assertEqual(q.inspect(q.render("", {key: value}))[key], value)
+            for bad in [value + "é", " leading", "trailing ", " ", "a\tb", "a\nb", "a\u200bb", 42, ["a"]]:
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    q.render("", {key: bad})
+            for raw in ('"' + value + 'é"', "[x]", "{item: other}", "a\nmem_" + key + ": b"):
+                text = "---\nmem_" + key + ": " + raw + "\n---\n"
+                with self.subTest(key=key, raw=raw):
+                    info = q.inspect(text)
+                    self.assertEqual(info["state"], "invalid")
+                    self.assertEqual(info[key], "")
+                    with self.assertRaises(ValueError):
+                        q.render(text, dict(kind="observation"))
+        for bad in ("sha256:", "sha256:abc", "sha256:" + "z" * 64):
+            with self.subTest(revision=bad), self.assertRaises(ValueError):
+                q.render("", {"source_revision": bad})
+
+    def test_changing_source_drops_inherited_evidence(self):
+        note = q.render("", {**VERIFIED, **EVIDENCE}, "Body")
+        self.assertEqual(q.inspect(note)["state"], "verified")
+        for changes, origin in [({"source": "New document"}, ""), ({"origin": "doc:b"}, "doc:b")]:
+            updated = q.inspect(q.render(note, changes))
+            self.assertEqual(updated["state"], "changed")
+            self.assertEqual(updated["scope"], EVIDENCE["scope"])
+            self.assertEqual(updated["origin"], origin)
+            self.assertEqual(updated["source_revision"], "")
+        verified = q.inspect(q.render(note, dict(source="Another", state="verified")))
+        self.assertEqual(verified["state"], "verified")
+        self.assertEqual(verified["source_revision"], "")
+        new = dict(source="Another", origin="new", source_revision="v2", state="verified")
+        verified = q.inspect(q.render(note, new))
+        self.assertEqual({k: verified[k] for k in new}, new)
+        same = q.inspect(q.render(note, dict(source=SOURCE, origin=EVIDENCE["origin"])))
+        self.assertEqual(same, q.inspect(note))
+
+    def test_explicit_revision_survives_source_change_and_review(self):
+        note = q.render("", {**VERIFIED, **EVIDENCE}, "Body")
+        changed = q.render(note, dict(source="New mirror", source_revision=EVIDENCE["source_revision"]))
+        self.assertEqual(q.inspect(changed)["state"], "changed")
+        self.assertEqual(q.inspect(changed)["origin"], "")
+        for state in ("disputed", "unverified", "verified"):
+            changed = q.render(changed, dict(state=state))
+            info = q.inspect(changed)
+            self.assertEqual(info["state"], state)
+            self.assertEqual(info["source_revision"], EVIDENCE["source_revision"])
+            self.assertEqual(info["verified_on"], TODAY if state == "verified" else "")
+        changed = q.render(changed, dict(source_revision="v2"))
+        self.assertEqual(q.inspect(changed)["state"], "changed")
+        self.assertEqual(q.inspect(q.render(changed, dict(state="verified")))["state"], "verified")
+
     def test_hash_binds_content_kind_and_provenance(self):
         fields = dict(VERIFIED, name="chain", description="Request rate", type="project", expires="2099-01-01")
         original = q.render("", fields, "200/min")
