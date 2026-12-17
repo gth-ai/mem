@@ -37,11 +37,11 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
-## New in v2.2.0
+## New in v2.3.0
 
-Keep a hypothesis visible when another agent picks up your work. For example, use `mem add "Queue delay" --desc "Retries may explain the delay" --kind hypothesis --source "Trace 42"`. A check applies to a specific revision. Edits, expiry and disputes show up in the hub and in agent context.
+Switch agents with `mem resume --brief`. The same short handover appears at startup when a recent session is available. It includes a command for the selected conversation and flags missing detail. No named thread or extra model is required.
 
-**[v2.2.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
+**[v2.3.0 guide and upgrade instructions](docs/v2.md)** · [Changelog](CHANGELOG.md)
 
 ## Follow a task across agents
 

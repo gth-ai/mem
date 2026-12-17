@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0
+
+- Pick up a single session with `mem resume --brief` or the local MCP resume tool. Named threads are optional.
+- Use one compact handover at startup and on demand. Preserve whole statements, cite the source and flag missing detail before action.
+- Skip global reindexing during startup and short resume. Read bounded excerpts from large JSONL logs. Run `mem install` to refresh agent instructions.
+
 ## 2.2.0
 
 - Mark observations, hypotheses and decisions in Markdown. Record a source and optional expiry. Verification is tied to the checked content and its date.

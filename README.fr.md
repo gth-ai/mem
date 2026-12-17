@@ -37,11 +37,11 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.2.0
+## Nouveautés de la v2.3.0
 
-Une hypothèse reste visible quand un autre agent reprend ton travail. Exemple avec `mem add "Latence" --desc "Les relances pourraient expliquer le délai" --kind hypothesis --source "Trace 42"`. La vérification porte sur une version précise. Les modifications, les échéances et les contestations apparaissent dans le hub et dans le contexte des agents.
+Passe d’un agent à l’autre avec `mem resume --brief`. Le même relais court apparaît au démarrage quand une session récente est disponible. Il donne la commande pour retrouver la conversation choisie et signale les détails manquants. Aucun fil nommé ni modèle supplémentaire à configurer.
 
-**[Guide v2.2.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
+**[Guide v2.3.0 et mise à jour](docs/v2.fr.md)** · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 
