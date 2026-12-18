@@ -74,6 +74,28 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(report["ok"], code == 0)
         return {item["component"]: item for item in report["checks"]}
 
+    def test_windows_launchers_preserve_exact_line_endings_on_reinstall(self):
+        # Also exercise both launchers on Unix in a separate disposable home.
+        code = """
+import runpy, sys, os
+ns = runpy.run_path(sys.argv[1])
+install = ns["install_win_shims"]
+install.__globals__["MEM_BIN"] = os.path.join(os.getcwd(), "bin", "mem.cmd")
+install()
+"""
+        cmd = [sys.executable, "-B", "-c", code, str(self.cli)]
+        subprocess.run(cmd, cwd=self.home, env=self.env, check=True, timeout=30)
+        batch = self.home / "bin/mem.cmd"
+        shell = self.home / "bin/mem"
+        self.assertTrue(batch.read_bytes().endswith(b"%*\r\n"))
+        self.assertEqual(batch.read_bytes().count(b"\r"), 1)
+        self.assertTrue(shell.read_bytes().startswith(b"#!/bin/sh\n"))
+        self.assertNotIn(b"\r", shell.read_bytes())
+        for launcher in (shell, batch):
+            os.utime(launcher, (1000000000, 1000000000))
+        subprocess.run(cmd, cwd=self.home, env=self.env, check=True, timeout=30)
+        self.assertEqual([f.stat().st_mtime for f in (shell, batch)], [1000000000] * 2)
+
     def test_empty_home(self):
         self.run_cli("doctor", "--read-only", code=1)
         self.report("doctor", code=1)

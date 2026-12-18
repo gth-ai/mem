@@ -126,6 +126,30 @@ def win_shims():
             os.path.join(os.path.dirname(MEM_BIN), "mem"): '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (py, sc)}
 
 
+def win_shim_status(path, text):
+    expected = text.encode("utf-8")
+    try:
+        if os.path.islink(path):
+            return "conflict"
+        with open(path, "rb") as stream:
+            return "ok" if stream.read(len(expected) + 1) == expected else "changed"
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "conflict"
+
+
+def install_win_shims():
+    # Each launcher specifies its own endings. Text-mode translation on Windows
+    # would turn CRLF into CRCRLF and break the Git Bash shebang.
+    for path, text in win_shims().items():
+        status = win_shim_status(path, text)
+        if status == "conflict":
+            raise OSError("Cannot safely replace launcher: " + path)
+        if status != "ok":
+            atomic_write(path, text, newline="")
+
+
 def is_link(path):
     """Lien symbolique, ou jonction sous Windows (os.path.islink ne les voit pas)."""
     if os.path.islink(path):
@@ -273,7 +297,7 @@ def read_text(path, limit=None):
         return ""
 
 
-def atomic_write(path, text, mode=None):
+def atomic_write(path, text, mode=None, newline=None):
     path_real = real(path) if os.path.islink(path) else path
     d = os.path.dirname(path_real)
     os.makedirs(d, exist_ok=True)
@@ -281,7 +305,7 @@ def atomic_write(path, text, mode=None):
         mode = os.stat(path_real).st_mode & 0o777
     fd, tmp = tempfile.mkstemp(prefix=".mem-", dir=d)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
             fh.write(text)
         if mode is not None:
             os.chmod(tmp, mode)
@@ -2771,9 +2795,7 @@ def cmd_install(args):
     src = MEM_SCRIPT
     try:
         if WIN:
-            for path, text in win_shims().items():
-                if read_text(path) != text:
-                    atomic_write(path, text)
+            install_win_shims()
         else:
             os.chmod(src, 0o755)
             if os.path.islink(MEM_BIN) and real(MEM_BIN) != src:
@@ -3262,7 +3284,8 @@ def static_checks(args, mode):
 
     if mode != "instructions":
         if WIN:
-            cli = "ok" if all(read_text(p) == v.replace("\r\n", "\n") for p, v in win_shims().items()) else "missing"
+            statuses = {win_shim_status(p, text) for p, text in win_shims().items()}
+            cli = next(s for s in ("conflict", "missing", "changed", "ok") if s in statuses)
         elif not os.path.lexists(MEM_BIN):
             cli = "missing"
         elif os.path.islink(MEM_BIN):
