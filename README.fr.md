@@ -37,7 +37,13 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.5.1
+## Nouveautés de la v2.6.0
+
+**Un seul rappel au démarrage.** Si Codex charge deux fois le même hook au même instant, mem filtre le doublon. Quand plusieurs conversations partagent ton dossier personnel, choisis le sujet avant de relire une réponse.
+
+Utilise `mem doctor --instructions` pour repérer les conflits de configuration et `mem install --dry-run` pour prévisualiser la mise à jour sans rien écrire.
+
+### Vérifier une fiche
 
 Le bouton **Avant d’agir** reste visible dans la barre du hub, quelle que soit la vue. Choisis une fiche de projet ou une fiche globale, indique l’usage prévu et précise la cible si nécessaire. Le hub te dit quoi vérifier sans modifier la fiche ni déclencher d’action.
 
@@ -47,7 +53,7 @@ Une règle vérifiée en préproduction s’applique-t-elle en production ? Dans
 
 L’origine, sa révision et le périmètre restent facultatifs. La reprise courte tient en 900 caractères. Le contrôle se fait à la demande, sans service supplémentaire. Un avis ne vaut jamais autorisation.
 
-**[Guide v2.5.1 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
+**[Guide v2.6.0 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 

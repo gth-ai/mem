@@ -37,7 +37,13 @@ I use several coding agents on the same machine: Claude Code, Codex, Antigravity
 - **Local by default.** Python 3.9 or newer, standard library only. Optional sync uses a private folder you choose.
 - **French or English**, for the messages, the instructions written to the agents and the page.
 
-## New in v2.5.1
+## New in v2.6.0
+
+**One startup reminder.** If two Codex hooks fire together for the same session, mem filters the duplicate. When multiple conversations share your home folder, pick a topic before reading an earlier answer.
+
+Run `mem doctor --instructions` to spot configuration conflicts and `mem install --dry-run` to preview an upgrade without writing files.
+
+### Check a memory
 
 The **Before acting** button stays visible in the hub toolbar in every view. Choose a project or global memory, select the intended use and enter a target if needed. The hub tells you what to check without editing the note or taking any action.
 
@@ -47,7 +53,7 @@ Does a rule checked on staging also apply to production? In the hub, choose **Mo
 
 Origin, revision and scope remain optional. Short handovers still fit in 900 characters. Checks run on demand without an extra service. The result never grants permission.
 
-**[v2.5.1 guide and upgrade instructions](docs/v2.md)** · [Worked example](docs/v2.md#check-a-decision-before-use) · [Changelog](CHANGELOG.md)
+**[v2.6.0 guide and upgrade instructions](docs/v2.md)** · [Worked example](docs/v2.md#check-a-decision-before-use) · [Changelog](CHANGELOG.md)
 
 ## Follow a task across agents
 

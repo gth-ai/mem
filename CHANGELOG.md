@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.0
+
+- Filter duplicate Codex startup deliveries. In a shared home folder, show a topic picker when recent sessions compete.
+- Shorten the generated instructions and keep detailed examples in the shared skill.
+- Inspect settings with `mem doctor --read-only` or `mem doctor --instructions`. Preview changes with `mem install --dry-run`. All three support `--json`.
+- Run the same release checks locally and in CI with `python3 scripts/check.py`. Use `--quick` for focused feedback.
+
 ## 2.5.1
 
 - The hub separates navigation from search and actions. Use a compact view switcher on small screens. Handoffs now show a timeline with the project and agent.

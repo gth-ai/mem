@@ -1,0 +1,8 @@
+# Request review of changes to release checks and trust boundaries.
+/.github/ @gth-ai
+/.claude/ @gth-ai
+/REVIEW.md @gth-ai
+/scripts/check.py @gth-ai
+/tests/ @gth-ai
+/bin/ @gth-ai
+/ui/ @gth-ai
