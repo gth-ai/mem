@@ -83,3 +83,9 @@ class AsideSharing(Sandbox):
         self.mem(*args, code=1)
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(self.ask("mem_search", {"query": ""}), [])
+
+    def test_probe_exercises_reader_without_echoing_contents(self):
+        self.assertFalse(json.loads(self.mem("aside", "probe"))["read"])
+        self.share()
+        data = json.loads(self.mem("aside", "probe"))
+        self.assertEqual(data, {"server": "mem-aside", "search": True, "read": True})

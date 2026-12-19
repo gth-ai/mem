@@ -34,6 +34,9 @@ class AsideError(Exception):
 def _valid(argv):
     if not isinstance(argv, list) or not all(isinstance(s, str) and "\0" not in s for s in argv):
         return False
+    if argv[:1] == ["repl"]:
+        from .webproof import valid_command
+        return valid_command(argv)
     if argv == ["account", "status", "--json"]:
         return True
     if (len(argv) == 9 and argv[:5] == ["session", "list", "--host", "local", "--account"]

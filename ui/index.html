@@ -196,8 +196,12 @@
     <section class="card aside-panel">
       <div class="aside-heading">
         <div><h2 data-en="Aside access to mem">Accès d’Aside à mem</h2><small data-en="The mem mcp --aside server limits reading to excerpts allowed in Memories.">Le serveur mem mcp --aside limite la lecture aux extraits autorisés dans Mémoires.</small></div>
-        <button type="button" class="ghost" id="aside-manage" data-en="Manage excerpts">Gérer les extraits</button>
+        <div class="ctl-buttons">
+          <button type="button" class="ghost" id="aside-probe" data-en="Test local MCP">Tester le serveur MCP</button>
+          <button type="button" class="ghost" id="aside-manage" data-en="Manage excerpts">Gérer les extraits</button>
+        </div>
       </div>
+      <div id="aside-status" role="status"></div>
       <div id="aside-shares" aria-live="polite"></div>
     </section>
     <div id="agents"></div>

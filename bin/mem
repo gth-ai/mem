@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from memlib import threads, retrieval, history, quality, exchange, locking, qualification, corrections, checks
 from functools import lru_cache
 
-RELEASE = "2.8.0"
+RELEASE = "2.9.0"
 VERSION = "8"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
@@ -3642,6 +3642,45 @@ def aside_capture(folder, text, source):
     return {"path": path, "date": date, "state": "unverified"}
 
 
+def web_evidence_path(note):
+    return os.path.join(CACHE_DIR, "web-checks", history.digest(note["path"]) + ".json")
+
+
+def latest_web_evidence(note):
+    from memlib import webproof
+    path = web_evidence_path(note)
+    if is_link(path) or not os.path.isfile(path):
+        return None
+    try:
+        result = json.loads(read_text(path, 4096))
+        if (set(result) == {"status", "reason", "fingerprint", "url", "checkedAt", "revision", "quoteHash"}
+                and all(isinstance(v, str) for v in result.values())
+                and result["revision"] == history.digest(note["text"])
+                and result["url"] in webproof.sources(note)
+                and result["status"] in ("matches", "missing")
+                and re.fullmatch(r"sha256:[a-f0-9]{64}", result["fingerprint"])
+                and re.fullmatch(r"[a-f0-9]{64}", result["quoteHash"])
+                and parse_ts(result["checkedAt"]) > 0):
+            return result
+    except (ValueError, RecursionError, TypeError):
+        pass
+    return None
+
+
+def verify_web(note, url, quote):
+    from memlib import webproof
+    result = webproof.evidence(note, url, quote)
+    with locking.writer(HUB):
+        if not reviewable(note["path"]) or history.digest(read_text(note["path"])) != result["revision"]:
+            raise ValueError("stale")
+        path = web_evidence_path(note)
+        if is_link(path) or is_link(os.path.dirname(path)):
+            raise ValueError("invalid-store")
+        # Invalidate the last observation on an inconclusive attempt. Never save the page or quote.
+        atomic_write(path, json.dumps(result if result["fingerprint"] else {}), 0o600)
+    return result
+
+
 def aside_request(body, actions=None):
     from memlib import aside
     action = body.get("action")
@@ -3651,6 +3690,11 @@ def aside_request(body, actions=None):
         return actions.preview(body["id"], body["operation"], body["message"], body["updated"])
     if actions is not None and action == "confirm" and set(body) == {"action", "token"}:
         return actions.confirm(body["token"])
+    if action == "verify" and set(body) == {"action", "path", "revision", "url", "quote"}:
+        return verify_web(ui_checked_note(body), body["url"], body["quote"])
+    if action == "probe" and set(body) == {"action"}:
+        from memlib import aside_share
+        return aside_share.probe(MEM_SCRIPT)
     if action == "sessions" and set(body) == {"action"}:
         return {"sessions": aside.sessions()}
     if action == "search" and set(body) == {"action", "query"}:
@@ -3673,7 +3717,14 @@ def cmd_aside(args):
     from memlib import aside
     action = args.operation
     try:
-        if action == "capture":
+        if action in ("verify", "evidence"):
+            folder = memdir_for(HOME if args.glob else project_root(real(args.cwd or os.getcwd())))
+            note = managed_note(folder, args.name)
+            if action == "verify":
+                result = verify_web(note, args.url, args.excerpt)
+            else:
+                result = latest_web_evidence(note) or {"status": "unavailable"}
+        elif action == "capture":
             folder = memdir_for(HOME if args.glob else project_root(real(args.cwd or os.getcwd())))
             result = aside_capture(folder, args.excerpt, "Aside / " + args.source)
         elif action == "share":
@@ -3690,6 +3741,8 @@ def cmd_aside(args):
     except aside.AsideError as exc:
         raise ValueError("Aside / " + exc.code) from None
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if action in ("verify", "evidence") and result["status"] != "matches":
+        return 1
     return 0
 
 
@@ -3864,7 +3917,10 @@ def ui_memory(path):
         c = catalog(folder)
         m = c.unique(meta["stem"])
         if m and c.identifiable(m) and m["qualification"]["state"] != "invalid":
+            from memlib import webproof
             meta["reviewable"] = True
+            meta["webSources"] = webproof.sources(m)
+            meta["webEvidence"] = latest_web_evidence(m)
             titles = ui_index_titles(folder)
             for group in c.names.values():
                 if len(group) == 1 and c.identifiable(group[0]) and eligible_target(m, group[0]):
@@ -4429,7 +4485,7 @@ Antigravity, Gemini CLI, Grok...), pour passer d'un agent à l'autre sans rien r
   mem handoff "<texte>"   laisser une note de relais avant de changer d'agent
   mem sessions            sessions récentes, tous agents, tous projets
   mem monitor [start|stop|inspect PID|history|alerts|close PID]   sessions en direct
-  mem aside sessions | search | share | shares | revoke    liaison facultative avec Aside
+  mem aside sessions | search | capture | share | shares | revoke | verify | evidence    liaison facultative avec Aside
   mem ui                  ouvrir le hub dans le navigateur (local)
   mem doctor --read-only  diagnostic statique (--instructions, --json)
   mem install --dry-run   prévisualiser les changements sans écrire
@@ -4453,7 +4509,7 @@ Antigravity, Gemini CLI, Grok...), so work moves from one agent to another witho
   mem handoff "<text>"    leave a handoff note before switching agents
   mem sessions            recent sessions, all agents, all projects
   mem monitor [start|stop|inspect PID|history|alerts|close PID]   live sessions
-  mem aside sessions | search | share | shares | revoke    optional Aside bridge
+  mem aside sessions | search | capture | share | shares | revoke | verify | evidence    optional Aside bridge
   mem ui                  open the hub in the browser (local)
   mem doctor --read-only  static diagnostics (--instructions, --json)
   mem install --dry-run   preview changes without writing
@@ -4626,8 +4682,18 @@ def main(argv):
     ops = p.add_subparsers(dest="operation", required=True)
     ops.add_parser("sessions")
     ops.add_parser("shares")
+    ops.add_parser("probe")
     ops.add_parser("search").add_argument("query")
     ops.add_parser("revoke").add_argument("id")
+    for operation in ("verify", "evidence"):
+        web = ops.add_parser(operation)
+        web.add_argument("name")
+        place = web.add_mutually_exclusive_group()
+        place.add_argument("--global", dest="glob", action="store_true")
+        place.add_argument("--cwd")
+        if operation == "verify":
+            web.add_argument("--url", required=True)
+            web.add_argument("--excerpt", required=True)
     capture = ops.add_parser("capture")
     capture.add_argument("--source", required=True)
     capture.add_argument("--excerpt", required=True)

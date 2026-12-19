@@ -37,9 +37,9 @@ J'utilise plusieurs agents de code sur la même machine : Claude Code, Codex, An
 - **Local par défaut.** Python 3.9 ou plus récent, bibliothèque standard. La synchronisation facultative passe par un dossier privé que tu choisis.
 - **En français ou en anglais** : messages, consignes écrites aux agents et page.
 
-## Nouveautés de la v2.8.0
+## Nouveautés de la v2.9.0
 
-**Pilote les sessions Aside dans En direct.** Vérifie la cible avant de reprendre, réorienter ou arrêter une tâche. Crée un relais daté dans le projet de ton choix.
+**Vérifier la source** compare un passage de la fiche au texte visible dans un onglet Aside déjà ouvert. Le résultat est daté et lié à cette révision. Le bouton **Tester le serveur MCP** contrôle la lecture des extraits autorisés.
 
 Voir le [guide Aside](docs/v2.fr.md#aside) pour les réglages et les limites.
 
@@ -53,7 +53,7 @@ Une règle vérifiée en préproduction s’applique-t-elle en production ? Dans
 
 L’origine, sa révision et le périmètre restent facultatifs. La reprise courte tient en 900 caractères. Le contrôle se fait à la demande, sans service supplémentaire. Un avis ne vaut jamais autorisation.
 
-**[Guide v2.8.0 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
+**[Guide v2.9.0 et mise à jour](docs/v2.fr.md)** · [Exemple complet](docs/v2.fr.md#vérifier-une-décision-avant-dagir) · [Historique des changements](CHANGELOG.md)
 
 ## Suivre un travail sur plusieurs agents
 

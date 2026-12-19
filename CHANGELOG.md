@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.9.0
+
+- Compare a note excerpt with one already open Aside tab and keep a dated, revision-bound observation. Test the restricted MCP service in Agents.
+
 ## 2.8.0
 
 - Control Aside sessions in Live with a short-lived confirmation and a second check of the account and session. Save a handoff in a selected folder.

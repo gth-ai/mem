@@ -133,6 +133,57 @@ const AsideBridge = (() => {
     }), "aside-search");
     return h("div", {class:"aside-lookup"}, button, area);
   }
+  function webCheck(note) {
+    const text = stripFrontmatter(note.text).trim();
+    const urls = note.webSources || [];
+    const field = h("textarea", {rows:4, maxlength:500, "aria-label":t("Extrait exact","Exact quote")});
+    field.value = text.split("\n")[0].slice(0,500);
+    const source = h("select", {"aria-label":"Source"},urls.map(url => h("option", {value:url,text:url})));
+    const status = h("div", {"aria-live":"polite"});
+    function show(result, previous) {
+      const labels = {
+        matches:t("Extrait retrouvé dans l’onglet ouvert","Excerpt found in the open tab"),
+        missing:t("Extrait absent du texte visible","Excerpt absent from visible text"),
+        unavailable:t("Comparaison impossible","Cannot compare")
+      };
+      const reasons = {
+        "not-open":t("Ouvre la source dans Aside puis réessaie.","Open the source in Aside and retry."),
+        ambiguous:t("Plusieurs onglets ont la même adresse.","Multiple tabs have this address."),
+        editable:t("Un formulaire ou un éditeur est ouvert.","The page contains a form or editor."),
+        changed:t("L’onglet a changé pendant le contrôle.","The tab changed during the check."),
+        "invalid-quote":t("Utilise un extrait de 8 à 500 caractères.","Use a quote of 8 to 500 characters.")
+      };
+      status.replaceChildren(h("strong", {text:(previous ? t("Dernier contrôle · ","Last check · ") : "") + labels[result.status]}),
+        paragraph(new Date(result.checkedAt).toLocaleString(LOCALE)),
+        paragraph(result.url || reasons[result.reason] || t("Vérifie l’onglet et la connexion à Aside.","Check the tab and the Aside connection.")));
+      if (result.fingerprint) status.append(h("details", {}, h("summary", {text:t("Empreintes","Fingerprints")}),
+        paragraph(t("Page · ","Page · ") + result.fingerprint),
+        paragraph(t("Passage · ","Quote · ") + result.quoteHash), paragraph(t("Fiche · ","Note · ") + result.revision)));
+    }
+    if (note.webEvidence) show(note.webEvidence,true);
+    function reset() { status.replaceChildren(); }
+    source.onchange = field.oninput = reset;
+    const check = btn(t("Comparer avec l’onglet ouvert","Compare with open tab"), async () => {
+      if (check.disabled) return;
+      const quote = field.value.trim();
+      if (quote.length < 8 || !text.includes(quote)) {
+        status.textContent = t("Choisis un passage exact de la fiche, de 8 à 500 caractères.","Select an exact passage of 8 to 500 characters from the note.");
+        return;
+      }
+      check.disabled = field.disabled = source.disabled = true;
+      status.textContent = t("Comparaison en cours…","Comparing…");
+      try {
+        const result = await request("verify", {path:note.path, revision:note.revision, url:source.value, quote});
+        note.webEvidence = result.fingerprint ? result : null;
+        show(result,false);
+      } catch (e) { status.textContent = t("Rouvre la fiche et vérifie sa source.","Reopen the note and check its source."); }
+      finally { check.disabled = field.disabled = source.disabled = false; }
+    }, "aside-allow aside-compare");
+    dialog(t("Vérifier la source avec Aside","Check source with Aside"),
+      paragraph(t("La comparaison porte sur le texte visible dans un seul onglet déjà ouvert. Elle ne valide pas la fiche et ne recharge pas la page.",
+        "This checks visible text in one already open tab. It does not verify the note or reload the page.")),
+      source, field, check, status);
+  }
   function share(note) {
     const text = h("textarea", {rows:6, maxlength:900, "aria-label":t("Extrait partagé","Shared excerpt")});
     text.value = stripFrontmatter(note.text).trim().slice(0, 900);
@@ -174,6 +225,12 @@ const AsideBridge = (() => {
   document.addEventListener("DOMContentLoaded", () => {
     $("#aside-load").onclick = listSessions;
     $("#aside-manage").onclick = shared;
+    $("#aside-probe").onclick = e => run(e.currentTarget, $("#aside-status"), async () => {
+      const {read} = await request("probe");
+      return [paragraph(read ?
+        t("Recherche et lecture MCP réussies. La connexion du chat se vérifie dans Aside.","MCP search and read passed. Check the chat connection in Aside.") :
+        t("Le serveur répond. Aucun extrait actif à lire.","Server responding. No active excerpt to read."))];
+    });
   });
-  return {lookup, share};
+  return {lookup, share, webCheck};
 })();

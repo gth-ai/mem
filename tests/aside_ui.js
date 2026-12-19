@@ -1,4 +1,5 @@
-// Only with a fictional hub and a stub Aside CLI in its HOME.
+// Only with a fictional hub and a stub Aside CLI in its HOME. The deploy-pipeline
+// fixture must have a plain HTTPS source and a body matching the stub tab.
 async function exerciseAside(page) {
   const one = selector => page.locator(selector).first();
   const wait = selector => one(selector).waitFor({state:"visible",timeout:5500});
@@ -24,10 +25,20 @@ async function exerciseAside(page) {
   await click(".aside-search");
   await wait(".aside-hit");
   await click("#list button.item");
+  {
+    await click("#reader .aside-web");
+    await click(".aside-compare");
+    await wait(".aside-dialog details");
+    if (!(await one(".aside-dialog [aria-live]").innerText()).includes("Extrait retrouvé")) throw Error("missing proof");
+    await click(".aside-dialog .dismiss");
+  }
   await click("#reader .aside-share");
   await click(".aside-dialog .aside-allow");
   await one(".aside-dialog").waitFor({state:"detached",timeout:3500});
   await click('[data-view="agents"]');
+  await click("#aside-probe");
+  await wait("#aside-status p");
+  if (!(await one("#aside-status").innerText()).includes("lecture MCP")) throw Error("MCP probe failed");
   await click("#aside-manage");
   await click(".aside-revoke");
   await wait("#aside-shares > p");

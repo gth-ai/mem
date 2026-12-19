@@ -704,6 +704,7 @@ async function openMemory(path) {
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
       m.reviewable && m.revision ? h("div", {class:"review-actions"},
         h("button", {type:"button", class:"ghost check-button", "aria-haspopup":"dialog", onclick:() => openCheckPicker({memory:m})}, t("Avant d’agir", "Before acting")),
+        m.webSources?.length > 0 && h("button", {type:"button", class:"ghost aside-web", onclick:() => AsideBridge.webCheck(m)}, t("Vérifier la source", "Check source")),
         h("button", {type:"button", class:"ghost aside-share", onclick:() => AsideBridge.share(m)}, t("Partager avec Aside", "Share with Aside")),
         h("button", {type:"button", class:"ghost review-button", onclick:() => reviewMemory(m)}, t("Réviser la fiche", "Review memory")),
         h("a", {href:"#qualite"}, t("Voir les signalements", "View review queue"))) :
