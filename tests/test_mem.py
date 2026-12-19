@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 CLI = Path(__file__).resolve().parents[1] / "bin" / "mem"
 
@@ -33,6 +34,8 @@ class Sandbox(unittest.TestCase):
         e.update(HOME=str(self.home), USERPROFILE=str(self.home), MEM_HUB=str(self.hub),
                  MEM_LANG="en", MEM_NO_UI="1", MEM_AGENT="test", PYTHONUTF8="1")
         e.update(env)
+        # MEM_NO_UI suppresses hook startup, but install can restart an existing hub.
+        e["MEM_PORT"] = "0"
         r = subprocess.run([sys.executable, str(CLI), *map(str, args)], input=inp, cwd=self.project,
                            capture_output=True, env=e, encoding="utf8", timeout=45)
         self.assertEqual(r.returncode, code, (args, r.stdout, r.stderr))
@@ -62,6 +65,13 @@ class Sandbox(unittest.TestCase):
 
 
 class Reliability(Sandbox):
+    def test_sandbox_install_never_targets_the_desktop_hub(self):
+        # Inspect the launch without actually contacting a running hub on regression.
+        with patch.dict(os.environ, MEM_PORT="7717"), patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.mem("install", "--no-hooks")
+        self.assertEqual(run.call_args.kwargs["env"].get("MEM_PORT"), "0")
+
     def test_id_survives_age_and_volume(self):
         self.session("aaaaaa01", "Budget", 70 * 86400)
         for i in range(46):
