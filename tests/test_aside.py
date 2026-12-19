@@ -115,7 +115,138 @@ class Bridge(unittest.TestCase):
                 self.refused("failed", aside.run, args)
                 executable("echo 'private'")
                 self.refused("malformed", aside.run, args)
+                executable("""echo '{"incognito":true,"incognito":false}'""")
+                self.refused("malformed", aside.run, args)
                 executable("exec /bin/sleep 1")
                 self.refused("timeout", aside.run, args, timeout=0.1)
                 executable("exec /bin/dd if=/dev/zero bs=1024 count=1100")
                 self.refused("too-large", aside.run, args)
+
+
+class BrowserActions(unittest.TestCase):
+    """All requests use a simulated CLI, including the account and session lookups."""
+    def setUp(self):
+        self.actions = aside.Actions()
+        self.account = {"id": 2, "userId": "user", "incarnationId": "login"}
+        self.session = row()
+        self.rows = [self.session]
+        self.reply = {"session": {"id": "ses_1"}, "answer": "private", "outcome": "completed"}
+        self.sent = []
+        fake = patch.object(aside, "_execute", side_effect=self.transport)
+        self.addCleanup(fake.stop)
+        self.cli = fake.start()
+
+    def transport(self, argv, timeout):
+        if argv == ["account", "status", "--json"]:
+            return {"account": self.account}
+        if argv[:2] == ["session", "list"]:
+            self.assertIn("--account", argv)
+            self.assertEqual(argv[argv.index("--account") + 1], "u2")
+            return {"sessions": self.rows}
+        self.sent.append(argv)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+    def preview(self, operation="resume", message="Check", updated=None):
+        return self.actions.preview("ses_1", operation, message, updated or self.session["updatedAt"])
+
+    def test_exact_message_and_one_time_confirmation(self):
+        prompt = "--account u9 --host remote; $(date)"
+        plan = self.preview(message=prompt)
+        self.assertEqual(set(plan), {"token", "id", "title", "status", "operation", "message"})
+        self.assertEqual(self.sent, [])
+        self.assertEqual(plan["message"], prompt)
+        token = plan["token"]
+        plan.update(operation="stop", id="other", message="hidden")
+        receipt = self.actions.confirm(token)
+        self.assertTrue(receipt["ok"])
+        self.assertNotIn("private", str(receipt))
+        self.assertEqual(self.sent, [["session", "resume", "--host", "local", "--account", "u2",
+                                      "--json", "--", "ses_1", prompt]])
+        with self.assertRaises(aside.AsideError):
+            self.actions.confirm(token)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_stop_steer_and_concurrent_confirmations(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.session.update(status="running")
+        for operation, message in (("stop", ""), ("steer", "Review only")):
+            plan = self.preview(operation, message)
+            def confirm(_):
+                try:
+                    return self.actions.confirm(plan["token"])["ok"]
+                except aside.AsideError:
+                    return False
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(sum(pool.map(confirm, range(2))), 1)
+            self.assertEqual(self.sent[-1], ["session", operation, "--host", "local", "--account",
+                                             "u2", "--json", "--", "ses_1"] + ([message] if message else []))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_invalid_operations_messages_and_unknown_targets(self):
+        for op, message in (("resume", ""), ("steer", " "), ("resume", "token=private"),
+                            ("stop", "message"), ("queue", "no"), ("delete", ""), ([], "no"),
+                            ("resume", "x" * 1001), ("resume", "hello\u202eworld"), ("resume", 2)):
+            with self.assertRaises(aside.AsideError):
+                self.preview(op, message)
+        with self.assertRaises(aside.AsideError):
+            self.actions.preview("--id", "stop", "", self.session["updatedAt"])
+        self.cli.assert_not_called()
+        for op, message in (("stop", ""), ("steer", "new")):
+            with self.assertRaises(aside.AsideError):
+                self.preview(op, message)
+        with self.assertRaises(aside.AsideError):
+            self.preview(updated=self.session["createdAt"])
+        self.session["status"] = "unexpected"
+        with self.assertRaises(aside.AsideError):
+            self.preview()
+        self.assertFalse(self.sent)
+
+    def test_recheck_private_moved_expired_and_replaced_sessions(self):
+        for field, changed in (("id", "other"), ("incognito", True), ("incognito", None), ("status", "running"),
+                               ("title", "renamed"), ("updatedAt", "2026-12-18T10:12:14.000Z"),
+                               ("createdAt", "2026-10-18T11:12:14.000Z"), ("projectId", "other")):
+            original = self.session[field]
+            plan = self.preview()
+            self.session[field] = changed
+            with self.assertRaisesRegex(aside.AsideError, "stale"):
+                self.actions.confirm(plan["token"])
+            self.session[field] = original
+            with self.assertRaises(aside.AsideError):
+                self.actions.confirm(plan["token"])
+        plan = self.preview()
+        self.rows.append(row())
+        with self.assertRaisesRegex(aside.AsideError, "stale"):
+            self.actions.confirm(plan["token"])
+        self.assertFalse(self.sent)
+
+    def test_different_account_or_login_and_expiration(self):
+        for key in ("id", "userId", "incarnationId"):
+            plan = self.preview()
+            old = self.account[key]
+            self.account[key] = 12 if key == "id" else "changed"
+            with self.assertRaisesRegex(aside.AsideError, "account"):
+                self.actions.confirm(plan["token"])
+            self.account[key] = old
+        with patch.object(aside.time, "monotonic", return_value=100) as clock:
+            token = self.preview()["token"]
+            clock.return_value += 61
+            with self.assertRaisesRegex(aside.AsideError, "expired"):
+                self.actions.confirm(token)
+        self.assertFalse(self.sent)
+
+    def test_failures_are_final_do_not_disclose_or_resend(self):
+        for reply in (aside.AsideError("timeout"), aside.AsideError("failed"), {"error": "private"},
+                      {"sessionId": "other"}, {"session": {"id": "ses_1", "incognito": True}},
+                      {"sessionId": "ses_1", "outcome": "failed"},
+                      {"sessionId": "ses_1", "outcome": {"status": "error"}},
+                      {"sessionId": "ses_1", "outcome": "unknown"}, None):
+            self.reply = reply
+            token = self.preview()["token"]
+            with self.assertRaisesRegex(aside.AsideError, "^uncertain$"):
+                self.actions.confirm(token)
+            with self.assertRaisesRegex(aside.AsideError, "^expired$"):
+                self.actions.confirm(token)
+            self.assertEqual(len(self.sent), 1)
+            self.sent.clear()

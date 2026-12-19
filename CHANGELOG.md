@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.8.0
+
+- Control Aside sessions in Live with a short-lived confirmation and a second check of the account and session. Save a handoff in a selected folder.
+
 ## 2.7.0
 
 - Connect Aside on demand. List non-private sessions, search its memory alongside local results and save selected observations with a source. Share individual excerpts through a restricted read-only MCP server.

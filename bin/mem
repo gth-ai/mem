@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from memlib import threads, retrieval, history, quality, exchange, locking, qualification, corrections, checks
 from functools import lru_cache
 
-RELEASE = "2.7.0"
+RELEASE = "2.8.0"
 VERSION = "8"  # version of the managed instructions
 WIN = os.name == "nt"
 if WIN:  # hooks et serveur MCP échangent de l'UTF-8 par tubes, pas la page de code de la console
@@ -3642,11 +3642,15 @@ def aside_capture(folder, text, source):
     return {"path": path, "date": date, "state": "unverified"}
 
 
-def aside_request(body):
+def aside_request(body, actions=None):
     from memlib import aside
     action = body.get("action")
     if not all(isinstance(v, str) for v in body.values()):
         raise ValueError("invalid")
+    if actions is not None and action == "preview" and set(body) == {"action", "id", "updated", "operation", "message"}:
+        return actions.preview(body["id"], body["operation"], body["message"], body["updated"])
+    if actions is not None and action == "confirm" and set(body) == {"action", "token"}:
+        return actions.confirm(body["token"])
     if action == "sessions" and set(body) == {"action"}:
         return {"sessions": aside.sessions()}
     if action == "search" and set(body) == {"action", "query"}:
@@ -4137,7 +4141,8 @@ def ui_serve(port):
     import urllib.parse
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     build = ui_build()
-    from memlib import controls, live
+    from memlib import aside, controls, live
+    browser_actions = aside.Actions()
     hub = live.Hub(HUB, lambda: collect_sessions(None, days=365000, limit=sys.maxsize),
                    ui_session_row, all_stores, work_list, codex_homes, L)
     actions = controls.Controls(hub, MEM_SCRIPT, LANG)
@@ -4181,9 +4186,8 @@ def ui_serve(port):
                 return self.send(400, "{}")
             if self.path == "/api/aside":
                 # Slow external CLI calls must never block unrelated hub requests.
-                from memlib import aside
                 try:
-                    data = aside_request(body)
+                    data = aside_request(body, browser_actions)
                     return self.send(200, json.dumps(data, ensure_ascii=False))
                 except aside.AsideError as exc:
                     return self.send(409, json.dumps({"error": exc.code}))

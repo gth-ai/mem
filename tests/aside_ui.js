@@ -11,6 +11,14 @@ async function exerciseAside(page) {
   await click("#aside-load");
   await wait("#aside-sessions .aside-row");
   if (await page.locator("#aside-sessions .aside-row").count() !== 1) throw Error("private session");
+  await click(".aside-resume");
+  await one(".aside-dialog textarea").fill("Check the fictional documentation");
+  await click(".aside-preview");
+  await wait(".aside-confirm");
+  if (!(await one(".aside-dialog strong").innerText()).includes("demo123")) throw Error("wrong target");
+  await click(".aside-confirm");
+  await page.getByText("Commande reçue par Aside.").waitFor({state:"visible",timeout:5000});
+  await click(".aside-dialog .dismiss");
   await one("#q").fill("deploy-pipeline");
   await wait("#list button.item");
   await click(".aside-search");

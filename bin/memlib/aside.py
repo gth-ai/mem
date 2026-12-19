@@ -1,10 +1,12 @@
 """On-demand local Aside CLI. No startup hooks, history capture or transcript cache."""
 from collections import Counter
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import subprocess
 import threading
@@ -32,6 +34,11 @@ class AsideError(Exception):
 def _valid(argv):
     if not isinstance(argv, list) or not all(isinstance(s, str) and "\0" not in s for s in argv):
         return False
+    if argv == ["account", "status", "--json"]:
+        return True
+    if (len(argv) == 9 and argv[:5] == ["session", "list", "--host", "local", "--account"]
+            and re.fullmatch(r"u[0-9]{1,9}", argv[5])):
+        return argv[6:] == ["--limit", "200", "--json"]
     if (len(argv) == 7 and argv[:5] == ["session", "list", "--host", "local", "--limit"]
             and argv[6] == "--json"):
         return argv[5] in {str(n) for n in range(1, 201)}
@@ -73,6 +80,10 @@ def run(argv, timeout=8):
     """Execute a fixed argument vector. Never resolve a program from the project or PATH."""
     if not _valid(argv) or type(timeout) not in (float, int) or not 0 < timeout <= 120:
         raise AsideError("invalid")
+    return _execute(argv, timeout)
+
+
+def _execute(argv, timeout):
     if os.name != "posix":
         raise AsideError("unavailable")
     if not _SLOTS.acquire(blocking=False):
@@ -129,20 +140,20 @@ def sessions(limit=30):
     if type(limit) is not int or not 1 <= limit <= 200:
         raise AsideError("invalid")
     data = run(["session", "list", "--host", "local", "--limit", str(limit), "--json"])
+    return [item for item, _ in _public(data)][:limit]
+
+
+def _public(data):
     rows = _rows(data.get("sessions") if isinstance(data, dict) else None)
     counts = Counter(row["id"] for row in rows if isinstance(row.get("id"), str))
-    result = []
     for row in rows:
         sid, status = row.get("id"), row.get("status")
         if (row.get("incognito") is not False or not isinstance(sid, str) or not _ID.fullmatch(sid)
                 or counts[sid] != 1 or not isinstance(status, str) or not re.fullmatch(r"[a-z][a-z_-]{0,31}", status)
                 or not all(_timestamp(row.get(k)) for k in ("createdAt", "updatedAt"))):
             continue
-        result.append(dict(id=sid, title=_text(row.get("title"), 160) or "Aside", status=status,
-                           createdAt=row["createdAt"], updatedAt=row["updatedAt"]))
-        if len(result) == limit:
-            break
-    return result
+        yield dict(id=sid, title=_text(row.get("title"), 160) or "Aside", status=status,
+                   createdAt=row["createdAt"], updatedAt=row["updatedAt"]), row
 
 
 def search(query, limit=5):
@@ -167,3 +178,112 @@ def search(query, limit=5):
         if len(result) == limit:
             break
     return result
+
+
+def _identity(*values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).digest()
+
+
+def _account():
+    data = run(["account", "status", "--json"])
+    account = data.get("account") if isinstance(data, dict) else None
+    if (not isinstance(account, dict) or type(account.get("id")) is not int
+            or not 0 <= account["id"] <= 999999999
+            or not all(isinstance(account.get(k), str) and account[k] for k in ("userId", "incarnationId"))):
+        raise AsideError("account")
+    return "u%d" % account["id"], _identity(account["userId"], account["incarnationId"])
+
+
+def _target(account, sid):
+    # Never inspect the transcript. An ID outside the bounded list requires a new selection.
+    data = run(["session", "list", "--host", "local", "--account", account, "--limit", "200", "--json"])
+    for public, raw in _public(data):
+        if public["id"] == sid:
+            # A change past the title display limit must also invalidate the preview.
+            return public, _identity(public, raw.get("title"), raw.get("projectId"), raw.get("ephemeral"))
+    raise AsideError("stale")
+
+
+def _accepted(data, sid):
+    if not isinstance(data, dict) or data.get("error") or data.get("ok") is False:
+        return False
+    session = data.get("session")
+    if isinstance(session, dict):
+        if session.get("incognito", False) is not False:
+            return False
+        session = session.get("id")
+    ids = [value for value in (session, data.get("sessionId"), data.get("session_id")) if value is not None]
+    if not ids or any(value != sid for value in ids):
+        return False
+    outcome = data.get("outcome")
+    if isinstance(outcome, dict):
+        if outcome.get("error") or outcome.get("ok") is False:
+            return False
+        outcome = outcome.get("status") or outcome.get("type")
+    if outcome is None:
+        return data.get("ok") is True
+    return outcome in ("success", "ok", "completed", "done", "accepted", "sent", "steered",
+                       "stopped", "interrupted", "resumed", "running")
+
+
+class Actions:
+    """Confirmation is local to this hub. No message, answer or token is persisted."""
+    def __init__(self):
+        self._pending = {}
+        self._lock = threading.Lock()
+        self._active = set()
+
+    def preview(self, sid, operation, message, updated):
+        if (not isinstance(sid, str) or not _ID.fullmatch(sid) or not _timestamp(updated)
+                or operation not in ("stop", "resume", "steer") or not isinstance(message, str)
+                or len(message) > 1000 or (operation == "stop" and message)
+                or (operation != "stop" and not _text(message, 1000))
+                or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") and c != "\n" for c in message)):
+            raise AsideError("invalid")
+        account = _account()
+        public, version = _target(account[0], sid)
+        required = "idle" if operation == "resume" else "running"
+        if public["status"] != required or public["updatedAt"] != updated:
+            raise AsideError("stale")
+        with self._lock:
+            now = time.monotonic()
+            self._pending = {k: v for k, v in self._pending.items() if v[0] > now and v[1] != sid}
+            if sid in self._active or len(self._pending) >= 32:
+                raise AsideError("busy")
+            token = secrets.token_urlsafe(32)
+            self._pending[token] = (now + 60, sid, account, version, operation, message)
+        return dict(token=token, id=sid, title=public["title"], status=public["status"],
+                    operation=operation, message=message)
+
+    def confirm(self, token):
+        if not isinstance(token, str) or len(token) != 43:
+            raise AsideError("invalid")
+        # Burn the token before any I/O, including a failed or indeterminate command.
+        with self._lock:
+            item = self._pending.pop(token, None)
+            if not item or time.monotonic() >= item[0]:
+                raise AsideError("expired")
+            expires, sid, account, version, operation, message = item
+            self._active.add(sid)
+        try:
+            if _account() != account:
+                raise AsideError("account")
+            if _target(account[0], sid)[1] != version:
+                raise AsideError("stale")
+            if time.monotonic() >= expires:
+                raise AsideError("expired")
+            args = ["session", operation, "--host", "local", "--account", account[0], "--json", "--", sid]
+            if operation != "stop":
+                args.append(message)
+            try:
+                receipt = _execute(args, 25 if operation == "resume" else 8)
+            except AsideError as exc:
+                if exc.code in ("busy", "unavailable"):
+                    raise
+                raise AsideError("uncertain") from None
+            if not _accepted(receipt, sid):
+                raise AsideError("uncertain")
+            return dict(ok=True, id=sid, operation=operation)
+        finally:
+            with self._lock:
+                self._active.discard(sid)

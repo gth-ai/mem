@@ -32,12 +32,66 @@ const AsideBridge = (() => {
           "Aside unavailable. Check the browser and local CLI.");
     } finally { button.disabled = false; }
   }
+  function actionBox(row, operation) {
+    const label = {resume:t("Reprendre","Resume"),steer:t("Réorienter","Redirect"),stop:t("Arrêter","Stop")}[operation];
+    const field = h("textarea", {maxlength:1000,rows:4,"aria-label":t("Message","Message")});
+    const status = h("div", {"aria-live":"polite"});
+    const prompt = operation === "stop" ?
+      t("Interrompre la tâche en cours ? L’historique sera conservé.","Interrupt the current task? Its history will remain.") :
+      t("Écris une consigne sans donnée sensible. Elle sera transmise au modèle d’Aside. La session conserve ses droits existants.",
+        "Write an instruction without sensitive data. It goes to Aside’s model under the session’s existing permissions.");
+    const review = btn(t("Vérifier la cible","Review target"), async () => {
+      if (review.disabled) return;
+      review.disabled = true;
+      field.disabled = true;
+      status.textContent = t("Vérification…","Checking…");
+      try {
+        const plan = await request("preview", {id:row.id, updated:row.updatedAt, operation, message:field.value.trim()});
+        if (!box.open) return;
+        const submit = btn(t("Confirmer","Confirm") + " · " + label, async () => {
+          if (submit.disabled) return;
+          submit.disabled = true;
+          status.textContent = t("Envoi en cours…","Sending…");
+          try {
+            await request("confirm", {token:plan.token});
+            status.textContent = t("Commande reçue par Aside.","Aside acknowledged the command.");
+            $("#aside-load").click();
+          } catch (e) {
+            status.textContent = ["stale","account","expired","busy","unavailable"].includes(e.message) ?
+              t("Action annulée. Actualise les sessions.","Action cancelled. Refresh the sessions.") :
+              t("Résultat incertain. Vérifie dans Aside avant de réessayer.","Outcome unknown. Check Aside before retrying.");
+          }
+        }, operation === "stop" ? "ctl-apply ctl-risk aside-confirm" : "aside-allow aside-confirm");
+        review.replaceWith(submit);
+        status.textContent = t("Confirmation valable 60 secondes.","Confirmation expires in 60 seconds.");
+        if (plan.message) field.value = plan.message;
+        target.textContent = plan.title + " · " + plan.id;
+      } catch (e) {
+        status.textContent = t("Vérifie le message et actualise les sessions. Rien n’a été envoyé.",
+          "Check the message and refresh the session list. Nothing was sent.");
+        field.disabled = false;
+        review.disabled = false;
+      }
+    }, "aside-preview");
+    const target = h("strong", {text:row.title + " · " + row.id});
+    const box = dialog(label + " · Aside", target, paragraph(prompt), operation !== "stop" && field, status, review);
+  }
+  function buttons(row) {
+    const tools = h("div", {class:"ctl-buttons"});
+    if (row.status === "idle") tools.append(btn(t("Reprendre","Resume"), () => actionBox(row,"resume"),"aside-resume"));
+    if (row.status === "running") tools.append(
+      btn(t("Réorienter","Redirect"), () => actionBox(row,"steer"),"aside-steer"),
+      btn(t("Arrêter","Stop"), () => actionBox(row,"stop"),"ctl-stop aside-stop"));
+    tools.append(btn(t("Créer un relais","Save handoff"), () => capture("Aside / session " + row.id, row.title), "aside-handoff"));
+    tools.append(copyButton(row.id,t("Identifiant","Session ID")));
+    return tools;
+  }
   function session(row) {
     const labels = {idle:t("En attente","Idle"),running:t("En cours","Running"),
       stopped:t("Arrêtée","Stopped"),error:t("Erreur","Error"),completed:t("Terminée","Completed")};
     return h("div", {class:"aside-row"}, h("div", {}, h("strong", {text:row.title}),
       h("small", {text:(labels[row.status] || row.status) + " · " + ago(Date.parse(row.updatedAt)/1000)})),
-      copyButton(row.id, t("Identifiant","Session ID")));
+      buttons(row));
   }
   function listSessions(e) {
     const area = $("#aside-sessions");
