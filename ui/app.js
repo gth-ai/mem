@@ -638,6 +638,7 @@ function renderList() {
   }
   box.append(h("div", { class: "listhead" }, h("strong", { text: title }), h("span", { text: sub }),
     !withStore && HubLinks.badge("store", state.store)));
+  if (state.query) box.append(AsideBridge.lookup(state.query));
   if (!items.length) box.append(h("div", { class: "empty", text: state.query ? t("Aucun résultat.", "No results.") : t("Aucune mémoire ici.", "No memory here.") }));
   for (const m of items) {
     if (m.kind === "session") {
@@ -703,6 +704,7 @@ async function openMemory(path) {
         h("span", { text: t("modifiée ", "modified ") + ago(m.mtime) })),
       m.reviewable && m.revision ? h("div", {class:"review-actions"},
         h("button", {type:"button", class:"ghost check-button", "aria-haspopup":"dialog", onclick:() => openCheckPicker({memory:m})}, t("Avant d’agir", "Before acting")),
+        h("button", {type:"button", class:"ghost aside-share", onclick:() => AsideBridge.share(m)}, t("Partager avec Aside", "Share with Aside")),
         h("button", {type:"button", class:"ghost review-button", onclick:() => reviewMemory(m)}, t("Réviser la fiche", "Review memory")),
         h("a", {href:"#qualite"}, t("Voir les signalements", "View review queue"))) :
         h("div", {class:"read-only-note"}, t("Lecture seule. Le contrôle s’applique aux fiches de projet et aux fiches globales compatibles.",

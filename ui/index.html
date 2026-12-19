@@ -6,6 +6,7 @@
 <title data-en="Shared memory">Mémoire partagée</title>
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/controls.css">
+<link rel="stylesheet" href="/aside.css">
 </head>
 <body>
 <header class="top">
@@ -126,6 +127,13 @@
       </div>
       <div id="live-actions"></div>
     </div>
+    <section class="card aside-panel">
+      <div class="aside-heading">
+        <div><h2 data-en="Aside sessions">Sessions Aside</h2><small data-en="On demand, without browsing history or private sessions.">Sur demande, sans historique ni sessions privées.</small></div>
+        <button type="button" class="ghost" id="aside-load" data-en="Show sessions">Voir les sessions</button>
+      </div>
+      <div id="aside-sessions" aria-live="polite"></div>
+    </section>
     <div id="live-message" hidden></div>
     <div id="live-stats" class="card" hidden></div>
     <div id="live-alerts"></div>
@@ -185,6 +193,13 @@
         <p class="lede" data-en="How each agent reaches the memory, and whether that is in place right now.">Par quel moyen chaque agent accède à la mémoire, et si ce moyen est en place en ce moment.</p>
       </div>
     </div>
+    <section class="card aside-panel">
+      <div class="aside-heading">
+        <div><h2 data-en="Aside access to mem">Accès d’Aside à mem</h2><small data-en="The mem mcp --aside server limits reading to excerpts allowed in Memories.">Le serveur mem mcp --aside limite la lecture aux extraits autorisés dans Mémoires.</small></div>
+        <button type="button" class="ghost" id="aside-manage" data-en="Manage excerpts">Gérer les extraits</button>
+      </div>
+      <div id="aside-shares" aria-live="polite"></div>
+    </section>
     <div id="agents"></div>
   </section>
 
@@ -204,6 +219,7 @@
 <script src="/charts.js"></script>
 <script src="/controls.js"></script>
 <script src="/monitor.js"></script>
+<script src="/aside.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

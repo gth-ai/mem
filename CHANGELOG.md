@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.7.0
+
+- Connect Aside on demand. List non-private sessions, search its memory alongside local results and save selected observations with a source. Share individual excerpts through a restricted read-only MCP server.
+
 ## 2.6.0
 
 - Filter duplicate Codex startup deliveries. In a shared home folder, show a topic picker when recent sessions compete.

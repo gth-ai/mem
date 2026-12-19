@@ -1,0 +1,14 @@
+.aside-panel { margin:12px 0 18px; padding:16px 18px; overflow-wrap:anywhere; }
+.aside-panel .aside-heading, .aside-row { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
+.aside-heading h2 { font-size:16px; margin:0; }
+.aside-panel small, .aside-results small, .aside-dialog p { display:block; color:var(--muted); font-size:13px; }
+.aside-panel button, .aside-lookup button { color:var(--accent); background:var(--accent-soft); min-height:33px; font-size:13px; }
+.aside-lookup { padding:8px 14px; }
+.aside-hit, .aside-row { padding:12px 0 4px; margin-top:10px; border-top:1px solid var(--line); font-size:14px; overflow-wrap:anywhere; }
+.aside-row>div:first-child { min-width:0; flex:1 1 200px; }
+.aside-hit p, .aside-row p { margin:5px 0; white-space:pre-wrap; }
+.aside-hit button { margin-top:8px; }
+.aside-dialog { max-height:88dvh; overflow:auto; overflow-wrap:anywhere; }
+.aside-dialog textarea, .aside-dialog input, .aside-dialog select { display:block; width:100%; font:inherit; padding:10px; background:var(--sunken); color:var(--ink); border:1px solid var(--line); border-radius:8px; margin:8px 0; }
+.aside-dialog .aside-allow { background:var(--accent); color:var(--surface); margin-top:8px; }
+.aside-dialog [aria-live] { color:var(--warn); font-size:14px; }

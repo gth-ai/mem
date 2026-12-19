@@ -1,0 +1,121 @@
+"""Aside integration uses only synthetic CLI responses and a fake executable."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+from memlib import aside
+
+
+def row(sid="ses_1", **overrides):
+    data = dict(id=sid, title="Review notes", status="idle", incognito=False,
+                projectId="private", trigger={"hidden": "private"}, ephemeral=True,
+                createdAt="2026-12-17T10:20:30.123Z", updatedAt="2026-12-17T10:23:30.123Z")
+    data.update(overrides)
+    return data
+
+
+class Bridge(unittest.TestCase):
+    def refused(self, code, fn, *args, **kwargs):
+        with self.assertRaises(aside.AsideError) as error:
+            fn(*args, **kwargs)
+        self.assertEqual((error.exception.code, str(error.exception)), (code, code))
+
+    @patch.object(aside, "run")
+    def test_sessions_metadata_only(self, call):
+        public = row()
+        missing = row("missing")
+        del missing["incognito"]
+        call.return_value = {"sessions": [public, missing, row("--option"), row("bad", status="a b"),
+                                          row("bad2", updatedAt="private"),
+                                          *[row("id%d" % i, incognito=x)
+                                            for i, x in enumerate((True, "false", None, 0, []))]]}
+        self.assertEqual(aside.sessions(), [{k: public[k] for k in ("id", "title", "createdAt", "updatedAt", "status")}])
+        call.assert_called_once_with(["session", "list", "--host", "local", "--limit", "30", "--json"])
+
+    @patch.object(aside, "run")
+    def test_ambiguous_id_and_secret_titles(self, call):
+        call.return_value = {"sessions": [row("same"), row("same", incognito=True),
+                                          row("ok", title="password='sensitive data'"),
+                                          row("next", title="https://example.test/?secret=private"),
+                                          row("another", title="header\u202e\n" + "a" * 500)]}
+        rows = aside.sessions()
+        self.assertEqual([r["id"] for r in rows], ["ok", "next", "another"])
+        for value in ("sensitive", "private", "\u202e", "\n"):
+            self.assertNotIn(value, str(rows))
+        self.assertLessEqual(len(rows[-1]["title"]), 160)
+
+    @patch.object(aside, "run")
+    def test_memory_has_bounded_attributed_excerpt_only(self, call):
+        call.return_value = [{"path": "/Users/demo/notes/research.md", "line": 9, "title": "Résumé",
+                              "excerpt": "Answer\n" + "a" * 5000, "chunkId": "private"},
+                             {"excerpt": "password = never-publish", "path": "unsafe.md"},
+                             {"excerpt": "private", "path": "private.md", "incognito": True}]
+        result = aside.search("--host remote")
+        call.assert_called_once_with(["memory", "search", "--limit", "5", "--json", "--", "--host remote"])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(set(result[0]), {"title", "text", "source"})
+        self.assertEqual(result[0]["source"], "research.md:9")
+        self.assertTrue(result[0]["text"].startswith("Answer "))
+        self.assertLessEqual(len(result[0]["text"]), 600)
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("demo", str(result))
+
+    @patch.object(aside, "run")
+    def test_queries_and_limits(self, call):
+        for query in ("", "  ", "x\x00y", "x" * 501, "token=private", None):
+            self.refused("invalid", aside.search, query)
+        for limit in (0, True, 201, 1.5):
+            self.refused("invalid", aside.sessions, limit)
+        self.refused("invalid", aside.search, "abc", 11)
+        call.assert_not_called()
+        call.return_value = {"sessions": [row(), row("two")]}
+        self.assertEqual(len(aside.sessions(1)), 1)
+        call.return_value = [{"title": "t", "path": "one.md", "excerpt": "summary"}] * 2
+        self.assertEqual(len(aside.search("abc", 1)), 1)
+
+    @patch.object(aside, "run")
+    def test_malformed_and_empty_replies(self, call):
+        for invalid in ({}, {"sessions": None}, {"sessions": ["private"]}):
+            call.return_value = invalid
+            self.refused("malformed", aside.sessions)
+            self.refused("malformed", aside.search, "abc")
+        call.return_value = {"sessions": []}
+        self.assertEqual(aside.sessions(), [])
+        call.return_value = []
+        self.assertEqual(aside.search("abc"), [])
+
+    def test_never_execute_on_invalid_demand(self):
+        with patch.object(subprocess, "Popen") as call:
+            for args in ([], ["history", "read", "1", "--json"], ["memory", "search", "x"],
+                         ["session", "list", "--host", "remote", "--json"],
+                         ["session", "delete", "--host", "local", "--json"]):
+                self.refused("invalid", aside.run, args)
+            call.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Aside CLI requires POSIX pipes")
+    def test_local_cli_boundary_and_error_privacy(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+            exe = Path(td) / ".local/bin/aside"
+            exe.parent.mkdir(parents=True)
+            args = ["session", "list", "--host", "local", "--limit", "1", "--json"]
+            with patch.dict(os.environ, PATH=".", DAEMON_BASE_URL="private", ASIDE_API_TOKEN="private"):
+                self.refused("unavailable", aside.run, args)
+                def executable(body):
+                    exe.write_text("#!/bin/sh\n" + body + "\n", encoding="utf8")
+                    exe.chmod(0o700)
+                executable('test -z "$DAEMON_BASE_URL$ASIDE_API_TOKEN" && test "$PATH" != "." && echo \'{"sessions":[]}\'')
+                self.assertEqual(aside.run(args), {"sessions": []})
+                executable("echo private >&2; echo private; exit 1")
+                self.refused("failed", aside.run, args)
+                executable("echo 'private'")
+                self.refused("malformed", aside.run, args)
+                executable("exec /bin/sleep 1")
+                self.refused("timeout", aside.run, args, timeout=0.1)
+                executable("exec /bin/dd if=/dev/zero bs=1024 count=1100")
+                self.refused("too-large", aside.run, args)

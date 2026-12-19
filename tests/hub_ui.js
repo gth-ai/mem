@@ -53,6 +53,7 @@ async function exerciseHub(page) {
   await close();
   await visible("#view-relais");
   await loc("#q").fill("deploy-pipeline");
+  await loc("#list button.item").first().waitFor({state:"visible",timeout:6000});
   await loc("#list button.item").first().click({timeout:6000});
   await visible("#reader .check-button");
   for (const trigger of ["#before-acting", "#reader .check-button"]) {
